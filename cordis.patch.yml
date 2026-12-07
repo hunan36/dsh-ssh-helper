@@ -7,6 +7,12 @@
 # The row id stays `ssh-helper` (a stable, short loader identifier) while the
 # package is scoped: the browser module id inside client.js must equal the
 # package name, but the loader row id does not.
+#
+# Optional config:
+#   backupRoot: absolute remote path holding every backup archive.
+#               Defaults to /tmp/ssh-helper-backups, which is cleared on reboot
+#               (backups are a rollback window, not an archive of record).
+#               Point it somewhere persistent to keep archives across reboots.
 - insert:
     - id: ssh-helper
       name: '@hunan36/dsh-ssh-helper'

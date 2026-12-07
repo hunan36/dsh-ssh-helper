@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import test from 'node:test'
-import { backupLayout, remotePathWarnings, safeSegment, shQuote, validateRemotePath } from '../host/shell.js'
+import { backupLayout, legacyBackupDir, remotePathWarnings, safeSegment, shQuote, validateRemotePath } from '../host/shell.js'
 
 test('shQuote produces one safe POSIX single-quoted word', () => {
   const values = [
@@ -102,7 +102,7 @@ test('validateRemotePath rejects unsafe and system paths', () => {
 })
 
 test('remotePathWarnings reports risky locations', () => {
-  assert.ok(remotePathWarnings('/tmp/app').some((warning) => warning.includes('/tmp')))
+  assert.ok(remotePathWarnings('/tmp/app').some((warning) => warning.includes('/tmp') && warning.includes('reboot')))
   assert.ok(remotePathWarnings('/root').some((warning) => warning.includes('/root')))
   assert.ok(remotePathWarnings('/opt').some((warning) => warning.toLowerCase().includes('shallow')))
   assert.deepEqual(remotePathWarnings('/opt/app'), [])
@@ -122,7 +122,7 @@ test('safeSegment sanitizes and never returns an empty segment', () => {
   assert.match(safeSegment('a b\tc'), /^[A-Za-z0-9._-]+$/)
 })
 
-test('backupLayout uses the contract default directory and compact stamp', () => {
+test('backupLayout uses the /tmp default directory and compact stamp', () => {
   const layout = backupLayout({
     appDir: '/opt/web-api/',
     name: 'web-api',
@@ -130,9 +130,25 @@ test('backupLayout uses the contract default directory and compact stamp', () =>
   })
   assert.equal(layout.parent, '/opt')
   assert.equal(layout.baseName, 'web-api')
-  assert.equal(layout.dir, '/opt/.ssh-helper-backups/web-api')
-  assert.equal(layout.file, '/opt/.ssh-helper-backups/web-api/web-api-20261106T131500Z.tar.gz')
+  assert.equal(layout.dir, '/tmp/ssh-helper-backups/web-api')
+  assert.equal(layout.file, '/tmp/ssh-helper-backups/web-api/web-api-20261106T131500Z.tar.gz')
   assert.equal(path.posix.dirname(layout.file), layout.dir)
+})
+
+test('backupLayout honors a custom backup root and rejects unsafe ones', () => {
+  const layout = backupLayout({ appDir: '/srv/api', name: 'api', timestamp: 0, backupRoot: '/var/backups/ssh-helper' })
+  assert.equal(layout.dir, '/var/backups/ssh-helper/api')
+  assert.equal(layout.file, '/var/backups/ssh-helper/api/api-19700101T000000Z.tar.gz')
+  assert.throws(() => backupLayout({ appDir: '/srv/api', name: 'api', backupRoot: 'relative/path' }), (error) => error.code === 'invalid-path')
+  assert.throws(() => backupLayout({ appDir: '/srv/api', name: 'api', backupRoot: '/etc' }), (error) => error.code === 'invalid-path')
+})
+
+test('legacyBackupDir reproduces the pre-/tmp layout', () => {
+  assert.equal(legacyBackupDir({ appDir: '/opt/web-api', name: 'web-api' }), '/opt/.ssh-helper-backups/web-api')
+  assert.equal(legacyBackupDir({ appDir: '/srv/api/', name: 'API Service' }), '/srv/.ssh-helper-backups/API-Service')
+  assert.equal(legacyBackupDir({ appDir: '/opt/web-api' }), '/opt/.ssh-helper-backups/web-api')
+  assert.equal(legacyBackupDir({ appDir: '/etc', name: 'x' }), undefined)
+  assert.equal(legacyBackupDir({ appDir: 'relative', name: 'x' }), undefined)
 })
 
 test('backupLayout honors an explicit backup directory', () => {

@@ -12,6 +12,7 @@
 
 import { createAccountStore, resolveDataDir } from './host/accounts.js'
 import { registerApiRoutes } from './host/api.js'
+import { createBackupsService } from './host/backups.js'
 import { createDiscoverService } from './host/discover.js'
 import { createUpdateGate } from './host/gate.js'
 import { createHistoryStore } from './host/history.js'
@@ -21,6 +22,7 @@ import { createSshClient } from './host/ssh.js'
 import { registerTools } from './host/tools.js'
 import { createUpdateService } from './host/update.js'
 import { createUploadService } from './host/upload.js'
+import { DEFAULT_BACKUP_ROOT } from './host/shell.js'
 
 /** Services that must exist before this plugin mounts. */
 export const inject = ['tools', 'systemPrompt', 'webServer', 'connection']
@@ -77,18 +79,22 @@ function loadStore(ctx, label, store) {
 /**
  * Mount the plugin.
  * @param {object} ctx - host plugin context.
- * @param {object} [_config] - loader config (unused; the bundle passes `{}`).
+ * @param {{ backupRoot?: string }} [_config] - loader config; `backupRoot` overrides
+ *   the default `/tmp/ssh-helper-backups` backup root (an absolute remote path).
  */
 export function apply(ctx, _config) {
+  const config = _config && typeof _config === 'object' && !Array.isArray(_config) ? _config : {}
+  const backupRoot = typeof config.backupRoot === 'string' && config.backupRoot.trim() !== '' ? config.backupRoot.trim() : DEFAULT_BACKUP_ROOT
   const dir = resolveDataDir()
   const accounts = createAccountStore({ dir })
   const resources = createResourceStore({ dir, accounts })
   const history = createHistoryStore({ dir })
   const ssh = createSshClient()
   const discover = createDiscoverService({ ssh })
-  const update = createUpdateService({ ssh, resources, history })
+  const update = createUpdateService({ ssh, resources, history, backupRoot })
   const upload = createUploadService({ ssh, accounts, resources, history })
-  const gate = createUpdateGate({ update, upload, resources })
+  const backups = createBackupsService({ ssh, backupRoot })
+  const gate = createUpdateGate({ update, upload, resources, backups })
 
   loadStore(ctx, 'accounts', accounts)
   loadStore(ctx, 'resources', resources)
@@ -117,7 +123,7 @@ export function apply(ctx, _config) {
       ctx,
       'agent tools',
       () =>
-        registerTools(ctx, { accounts, resources, history, ssh, discover, update, upload, allowWrites: gateReady }),
+        registerTools(ctx, { accounts, resources, history, ssh, discover, update, upload, backups, allowWrites: gateReady }),
       disposers,
     )
     safelyRegister(ctx, 'system prompt section', () => registerPromptSection(ctx, { accounts, resources }), disposers)

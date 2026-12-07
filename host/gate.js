@@ -19,6 +19,8 @@ const APPLY_TOOL = 'ssh_helper_update_apply'
 const ROLLBACK_TOOL = 'ssh_helper_update_rollback'
 /** Tool name for the approved upload. */
 const UPLOAD_TOOL = 'ssh_helper_upload'
+/** Tool name for backup listing and cleanup. */
+const BACKUPS_TOOL = 'ssh_helper_backups'
 /** Maximum command length shown in an approval reason. */
 const REASON_COMMAND_LIMIT = 300
 
@@ -201,11 +203,57 @@ function askForUpload(target) {
 }
 
 /**
+ * Build the approval decision for one resolved backup cleanup.
+ *
+ * The prompt names every directory that will be touched and states the
+ * consequence plainly: the archives it deletes can no longer be used to roll
+ * back. Listing is not gated, so only `prune` and `purge` reach this function.
+ *
+ * @param {object} target - value from `backups.resolve`.
+ * @returns {{ kind: 'ask', reason: string, displayReason: { en: string, zh: string } }} decision.
+ */
+function askForBackups(target) {
+  const resourceName = line(target.resourceName)
+  const serverName = line(target.serverName)
+  const dir = line(target.dir)
+  const legacyDir = line(target.legacyDir)
+  const scope = target.scope === 'both' ? 'both directories' : target.scope === 'legacy' ? 'the legacy directory only' : 'the current directory only'
+  const scopeZh = target.scope === 'both' ? '两个目录' : target.scope === 'legacy' ? '仅旧目录' : '仅当前目录'
+  const purge = target.action === 'purge'
+  const actionEn = purge ? 'Delete ALL backup archives' : `Prune backup archives, keeping the newest ${target.keep}`
+  const actionZh = purge ? '删除全部备份归档' : `清理备份归档，只保留最新 ${target.keep} 份`
+
+  const english = [
+    `Approve backup cleanup for "${resourceName}" on ${serverName} (${scope}).`,
+    `${actionEn}.`,
+    `Current backup directory: ${dir}.`,
+  ]
+  if (legacyDir !== '') english.push(`Legacy backup directory: ${legacyDir}.`)
+  english.push(
+    'Archives removed here can no longer be restored, so the corresponding history entries lose their rollback target.',
+  )
+
+  const chinese = [
+    `批准清理 "${resourceName}"：服务器 ${serverName}（${scopeZh}）。`,
+    `${actionZh}。`,
+    `当前备份目录：${dir}。`,
+  ]
+  if (legacyDir !== '') chinese.push(`旧备份目录：${legacyDir}。`)
+  chinese.push('此处删除的归档将无法再用于回滚，对应的历史记录会失去可恢复的备份。')
+
+  return {
+    kind: 'ask',
+    reason: english.join('\n'),
+    displayReason: { en: english.join('\n'), zh: chinese.join('\n') },
+  }
+}
+
+/**
  * Create the `tools/pre-execute` handler.
- * @param {{ update: object, upload?: object, resources: object }} services - services (`update` must expose `peekPlan` and `resolveRollbackTarget`; `upload` must expose `resolve`).
+ * @param {{ update: object, upload?: object, resources: object, backups?: object }} services - services (`update` must expose `peekPlan` and `resolveRollbackTarget`; `upload` must expose `resolve`; `backups` must expose `resolve` and `pin`).
  * @returns {(exec: object, next: Function) => Promise<object>} waterfall handler.
  */
-export function createUpdateGate({ update, upload, resources } = {}) {
+export function createUpdateGate({ update, upload, resources, backups } = {}) {
   if (!update || typeof update !== 'object') throw new TypeError('createUpdateGate: update service is required')
   void resources
 
@@ -219,7 +267,7 @@ export function createUpdateGate({ update, upload, resources } = {}) {
             : exec && exec.tool && typeof exec.tool.name === 'string'
               ? exec.tool.name
               : ''
-      if (name !== APPLY_TOOL && name !== ROLLBACK_TOOL && name !== UPLOAD_TOOL) return next()
+      if (name !== APPLY_TOOL && name !== ROLLBACK_TOOL && name !== UPLOAD_TOOL && name !== BACKUPS_TOOL) return next()
 
       const args =
         exec && typeof exec.arguments === 'object' && exec.arguments !== null && !Array.isArray(exec.arguments)
@@ -233,6 +281,34 @@ export function createUpdateGate({ update, upload, resources } = {}) {
         const plan = update.peekPlan(planId, agentId)
         if (!plan || !Array.isArray(plan.blockers) || plan.blockers.length > 0) return next()
         return askForApply(plan)
+      }
+
+      if (name === BACKUPS_TOOL) {
+        // Listing is read-only and stays ungated; anything that deletes archives
+        // is resolved here, pinned, and turned into an approval prompt.
+        const action = typeof args.action === 'string' ? args.action.trim() : 'list'
+        if (action === 'list' || action === '') return next()
+        if (!backups || typeof backups.resolve !== 'function' || typeof backups.pin !== 'function') return next()
+        const query = typeof args.resource === 'string' ? args.resource.trim() : ''
+        if (query === '' || typeof resources.find !== 'function') return next()
+        const resource = resources.find(query)
+        if (!resource) return next()
+        let target
+        try {
+          target = backups.resolve({
+            resource,
+            action,
+            scope: args.scope,
+            keep: args.keep ?? args.keep_archives,
+            timeoutSeconds: args.timeout_seconds,
+          })
+        } catch {
+          // An invalid request is rejected by the tool body with guidance; it is
+          // never turned into an approval prompt.
+          return next()
+        }
+        backups.pin(target, agentId)
+        return askForBackups(target)
       }
 
       if (name === UPLOAD_TOOL) {

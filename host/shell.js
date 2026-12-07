@@ -15,6 +15,23 @@ import path from 'node:path'
 const MAX_PATH_LENGTH = 1024
 /** Maximum accepted sanitized path segment length. */
 const MAX_SEGMENT_LENGTH = 64
+/**
+ * Default root that holds every backup archive.
+ *
+ * Backups are a short-lived rollback window for the deploy that just landed, not
+ * an archive of record, so they live under `/tmp`: the filesystem is cleared on
+ * reboot, which keeps hundreds of megabytes of `tar.gz` from accumulating next
+ * to the deployed services. The tradeoff is explicit and surfaced in the plan
+ * warnings: after a reboot an old archive may be gone and rollback refuses
+ * cleanly instead of restoring a stale tree.
+ */
+export const DEFAULT_BACKUP_ROOT = '/tmp/ssh-helper-backups'
+/**
+ * Directory name used by plugin releases before the `/tmp` root existed. It sits
+ * next to the app directory, so it is still recognised for rollback of older
+ * history entries and for the explicit cleanup action.
+ */
+export const LEGACY_BACKUP_DIR_NAME = '.ssh-helper-backups'
 
 /** System roots that may never be used as an app or backup directory. */
 const BLOCKED_EXACT = new Set([
@@ -117,7 +134,7 @@ export function remotePathWarnings(remotePath, options = {}) {
   if (typeof remotePath !== 'string' || remotePath === '') return warnings
   const normalized = path.posix.normalize(remotePath)
   if (normalized === '/tmp' || normalized.startsWith('/tmp/')) {
-    warnings.push('Path is under /tmp, which may be cleared on reboot.')
+    warnings.push('Path is under /tmp, which is cleared on reboot (expected for short-lived backups).')
   }
   if (normalized === '/root') {
     warnings.push('Path is /root itself; the app and its backups would mix with the user home.')
@@ -168,21 +185,25 @@ function compactStamp(value) {
 /**
  * Compute the backup parent, directory and archive path for one resource.
  *
- * The archive path is `<dir>/<safeName>-<compactStamp>.tar.gz`; the default
- * directory is `<appParent>/.ssh-helper-backups/<safeName>`.
+ * The archive path is `<dir>/<safeName>-<compactStamp>.tar.gz`. The directory is
+ * `backupDir` when the resource pins one, otherwise
+ * `<backupRoot>/<safeName>` where `backupRoot` defaults to
+ * {@link DEFAULT_BACKUP_ROOT} (`/tmp/ssh-helper-backups`). The returned `parent`
+ * and `baseName` always describe the app directory, because rollback extracts an
+ * archive into the app directory's parent regardless of where it is stored.
  *
- * @param {{ appDir: string, backupDir?: string, name?: string, timestamp?: Date | number | string }} options - resource data.
+ * @param {{ appDir: string, backupDir?: string, name?: string, timestamp?: Date | number | string, backupRoot?: string }} options - resource data.
  * @returns {{ parent: string, baseName: string, dir: string, file: string }} layout.
  * @throws {Error & { code: 'invalid-path' }} when a path is not acceptable.
  */
-export function backupLayout({ appDir, backupDir, name, timestamp } = {}) {
+export function backupLayout({ appDir, backupDir, name, timestamp, backupRoot } = {}) {
   const app = validateRemotePath(appDir)
   const parent = path.posix.dirname(app)
   const baseName = path.posix.basename(app)
   const segment = safeSegment(name === undefined || name === null || name === '' ? baseName : name)
   const dir =
     backupDir === undefined || backupDir === null || backupDir === ''
-      ? path.posix.join(parent, '.ssh-helper-backups', segment)
+      ? path.posix.join(validateRemotePath(backupRoot ?? DEFAULT_BACKUP_ROOT), segment)
       : validateRemotePath(backupDir)
   const stamp = compactStamp(timestamp)
   return {
@@ -191,4 +212,27 @@ export function backupLayout({ appDir, backupDir, name, timestamp } = {}) {
     dir,
     file: path.posix.join(dir, `${segment}-${stamp}.tar.gz`),
   }
+}
+
+/**
+ * Compute the pre-`/tmp` backup directory of one resource.
+ *
+ * Older releases stored archives next to the app directory; records and history
+ * entries written then still reference that path, so rollback accepts it and the
+ * cleanup action can delete it. New updates never write here.
+ *
+ * @param {{ appDir: string, name?: string }} options - resource data.
+ * @returns {string | undefined} legacy directory, or undefined when the app
+ *   directory is not validated.
+ */
+export function legacyBackupDir({ appDir, name } = {}) {
+  let app
+  try {
+    app = validateRemotePath(appDir)
+  } catch {
+    return undefined
+  }
+  const baseName = path.posix.basename(app)
+  const segment = safeSegment(name === undefined || name === null || name === '' ? baseName : name)
+  return path.posix.join(path.posix.dirname(app), LEGACY_BACKUP_DIR_NAME, segment)
 }

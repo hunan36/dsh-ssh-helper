@@ -1,6 +1,6 @@
 {
   "name": "@hunan36/dsh-ssh-helper",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "SSH accounts, a deployment-directory catalogue, and approval-gated remote updates, rollbacks and uploads for DeepSeek Harness.",
   "keywords": [
     "dsh",

@@ -202,7 +202,7 @@ The API itself is `POST /ssh-helper/api/<method>` with a JSON envelope (`{ ok: t
 
 ## Tool reference
 
-Seven tools, all prefixed `ssh_helper_`. Accounts and resources are addressed by id or name (exact name, case-insensitive, then a unique name prefix).
+Eight tools, all prefixed `ssh_helper_`. Accounts and resources are addressed by id or name (exact name, case-insensitive, then a unique name prefix).
 
 | Tool | `action` / key inputs | Writes remotely | Approval |
 | --- | --- | --- | --- |
@@ -213,6 +213,7 @@ Seven tools, all prefixed `ssh_helper_`. Accounts and resources are addressed by
 | `ssh_helper_update_apply` | `plan_id` | yes | **every call** |
 | `ssh_helper_update_rollback` | `resource`; `history_id` (optional) | yes | **every call** |
 | `ssh_helper_upload` | `server`; `local_path`; `remote_path`; `resource` (optional); `timeout_seconds` (5–3600, default 300) | yes | **every call** |
+| `ssh_helper_backups` | `action: list \| prune \| purge`; `resource`; `scope: current \| legacy \| both`; `keep` (1–50); `timeout_seconds` (30–3600, default 600) | `list` no; `prune`/`purge` yes | `prune`/`purge` **every call** |
 
 There is deliberately **no generic remote-exec tool**. Ad-hoc commands stay in whatever other SSH plugin you already use; the system prompt tells the agent that changes to a catalogued deployment directory must go through `ssh_helper_update_*`, never through a generic exec.
 
@@ -224,9 +225,11 @@ Plans are single-use and short-lived: a plan expires after 15 minutes, is bound 
 - **File permissions.** Data files are written to a `.tmp` sibling and renamed into place, with mode `0600` applied to both the temporary file and the final file (best effort — a filesystem that rejects `chmod` cannot be corrected by the plugin). A file that fails to parse is quarantined as `<name>.corrupt-<timestamp>` and the plugin starts from an empty store instead of crashing.
 - **Path validation.** Every remote directory is checked: absolute path, ≤1024 characters, no control characters, no `..` segment, not exactly one of the blocked system directories (`/`, `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/run`, `/sbin`, `/sys`, `/usr`, `/var`, `/var/lib`, `/var/log`, `/var/run`, `/home`), and not anywhere below `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`, `/proc`, `/run`, `/sbin`, `/sys` or `/usr`. The backup directory is validated by the same rules, and a backup directory inside the app directory is rejected.
 - **Everything is quoted.** Every user-controlled value that reaches a remote shell goes through POSIX single-quote quoting (`'…'`, with embedded quotes escaped as `'\''`).
-- **Backup before change.** The default backup is a `tar.gz` of the app directory written to `<parent of appDir>/.ssh-helper-backups/<resource>/<resource>-<UTC stamp>.tar.gz`. If free space on the target filesystem is below `1.2 × directory size + 10 MiB`, the plan carries a blocker and cannot be applied.
+- **Backup before change.** The default backup is a `tar.gz` of the app directory written to `/tmp/ssh-helper-backups/<resource>/<resource>-<UTC stamp>.tar.gz`. Backups are a rollback window for the deploy that just landed, not an archive of record, so they live on `/tmp`: the directory is cleared on reboot and never accumulates next to the deployed services. If free space on the backup filesystem is below `1.2 × directory size + 10 MiB`, the plan carries a blocker and cannot be applied; when it is below roughly three times that, the plan warns. Configure `backupRoot` (host config) or per-resource `backupDir` to keep archives somewhere persistent.
+- **Archives are written atomically.** The tarball is produced as `<stamp>.tar.gz.partial` and renamed only after it is non-empty, so an interrupted backup is never offered as a rollback source. Old archives are pruned right after the new one lands, which means a *failed* update still leaves the backup directory bounded.
+- **Old archives are still rollbackable.** Releases before this one wrote to `<parent of appDir>/.ssh-helper-backups/<resource>/`. Rollback accepts archives recorded in either location, and `ssh_helper_backups` reports and cleans up the legacy directory. Deleting archives also deletes the ability to roll back to them.
 - **No automatic rollback.** If the update command, restart or verify fails, the run stops, keeps the backup and records the failure. Nothing is rolled back behind your back; you decide.
-- **Rollback is reversible.** The current directory is moved to `<appDir>.ssh-helper-before-rollback-<UTC stamp>` before the archive is extracted, so the pre-rollback state survives.
+- **Rollback is reversible.** The current directory is moved to `<appDir>.ssh-helper-before-rollback-<UTC stamp>` before the archive is extracted, so the pre-rollback state survives. After a fully successful rollback the older copies of that snapshot are pruned, so repeated rollbacks leave exactly one.
 - **Host keys are accepted as presented (v1).** The client sets `hostVerifier: () => true`. There is no `known_hosts` pinning and no TOFU prompt yet; treat the network path to your servers accordingly, and prefer a VPN or bastion.
 - **Shell is not interactive.** Update, restart and verify commands run as `cd <appDir> && bash -lc <command>` over a non-PTY session, with the SSH user's privileges. Interactive `sudo` prompts cannot be answered, so use `NOPASSWD` sudoers entries or `sudo -n`.
 - **Commands are visible by design.** The update, restart and verify commands appear verbatim in the approval prompt and in the history file. Never inline tokens, passwords or keys into a command; reference a file or an environment variable instead. Captured **output** is a different case: stdout and stderr tails are scrubbed before they are persisted, masking `password` / `passwd` / `passphrase` / `token` / `secret` / `api_key` assignments and PEM private-key blocks. That scrub is defence in depth, not a licence to echo secrets — a secret on its own line, with no `name=value` shape, is not caught.

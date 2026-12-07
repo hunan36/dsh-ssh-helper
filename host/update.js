@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { buildInspectCommand, parseInspectOutput } from './discover.js'
-import { backupLayout, remotePathWarnings, safeSegment, shQuote, validateRemotePath } from './shell.js'
+import { backupLayout, DEFAULT_BACKUP_ROOT, legacyBackupDir, remotePathWarnings, safeSegment, shQuote, validateRemotePath } from './shell.js'
 
 /** Cached plan lifetime (15 minutes). */
 const PLAN_TTL_MS = 15 * 60 * 1000
@@ -36,6 +36,13 @@ const TAIL_MAX_LENGTH = 8192
 const COMMAND_MAX_LENGTH = 8192
 /** Extra disk headroom required for a backup (10 MiB). */
 const BACKUP_HEADROOM_KB = 10 * 1024
+/**
+ * Free-space factor below which the backup filesystem earns a warning even
+ * though a single archive still fits: roughly "two or three archives left".
+ */
+const SPACE_TIGHT_FACTOR = 3
+/** Suffix used while an archive is being written; renamed on success only. */
+const PARTIAL_SUFFIX = '.partial'
 
 /**
  * Build one tagged error.
@@ -144,28 +151,53 @@ function parseFreeKB(text) {
 }
 
 /**
+ * Parse one numeric section such as `###BACKUP_FREE_KB`.
+ * @param {string} text - command output.
+ * @param {string} name - section name without the leading `###`.
+ * @returns {number | undefined} parsed kilobytes, or undefined when absent.
+ */
+function parseSectionKB(text, name) {
+  const match = new RegExp(`###${name}\\r?\\n([^\\r\\n]*)`).exec(String(text ?? ''))
+  if (match === null) return undefined
+  const value = Number.parseInt(match[1].trim(), 10)
+  return Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+/**
  * Run the read-only preflight for one app directory.
+ *
+ * Two free-space readings are collected: the app directory's filesystem (used
+ * for the legacy in-place backup case) and the backup directory's filesystem
+ * (used for the default `/tmp` root, which is frequently a separate tmpfs).
+ *
  * @param {object} account - full account record.
  * @param {string} appDir - validated absolute path.
  * @param {number} timeoutMs - command timeout.
+ * @param {string} [backupDir] - validated backup directory to measure.
  * @returns {Promise<object>} preflight facts.
  */
-async function runPreflight(ssh, account, appDir, timeoutMs) {
+async function runPreflight(ssh, account, appDir, timeoutMs, backupDir) {
   const command = [
     buildInspectCommand(appDir),
     "printf '\\n###FREE_KB\\n'",
     `__dir=${shQuote(appDir)}`,
     'while [ ! -d "$__dir" ] && [ "$__dir" != "/" ]; do __dir=$(dirname "$__dir"); done',
     'df -Pk "$__dir" 2>/dev/null | awk \'NR==2 {print $4}\'',
+    "printf '\\n###BACKUP_FREE_KB\\n'",
+    `__bdir=${shQuote(typeof backupDir === 'string' && backupDir !== '' ? backupDir : appDir)}`,
+    'while [ ! -d "$__bdir" ] && [ "$__bdir" != "/" ]; do __bdir=$(dirname "$__bdir"); done',
+    'df -Pk "$__bdir" 2>/dev/null | awk \'NR==2 {print $4}\'',
   ].join('\n')
   const result = await ssh.exec(account, command, { timeoutMs })
   const parsed = parseInspectOutput(result.stdout)
+  const backupFree = parseSectionKB(result.stdout, 'BACKUP_FREE_KB')
   return {
     exists: parsed.exists,
     writable: parsed.writable,
     physicalPath: parsed.physicalPath,
     sizeKB: parsed.sizeKB,
     freeKB: parseFreeKB(result.stdout),
+    backupFreeKB: backupFree === undefined ? parseFreeKB(result.stdout) : backupFree,
     markers: parsed.markers,
     git: parsed.git,
     serviceUnits: parsed.serviceUnits,
@@ -185,8 +217,13 @@ function collectBlockers({ appDir, preflight, updateCommand, backup }) {
   if (backup.enabled) {
     if (isInside(appDir, backup.dir)) blockers.push('The backup directory is inside the app directory.')
     const required = Math.ceil(preflight.sizeKB * 1.2) + BACKUP_HEADROOM_KB
-    if (!(preflight.freeKB >= required)) {
-      blockers.push(`Not enough free disk space for a backup: need about ${required} KB, have ${preflight.freeKB} KB.`)
+    // The archive is written straight into the backup directory, so the space
+    // that matters is its own filesystem, not the app directory's.
+    const free = Number.isFinite(preflight.backupFreeKB) ? preflight.backupFreeKB : preflight.freeKB
+    if (!(free >= required)) {
+      blockers.push(
+        `Not enough free disk space in the backup directory ${backup.dir}: need about ${required} KB, have ${free} KB.`,
+      )
     }
   }
   return blockers
@@ -194,10 +231,10 @@ function collectBlockers({ appDir, preflight, updateCommand, backup }) {
 
 /**
  * Collect non-blocking warnings for one plan.
- * @param {{ resource: object, appDir: string, preflight: object, backup: { enabled: boolean, dir: string } }} input - facts.
+ * @param {{ resource: object, appDir: string, preflight: object, backup: { enabled: boolean, dir: string }, backupRoot?: string }} input - facts.
  * @returns {string[]} warnings.
  */
-function collectWarnings({ resource, appDir, preflight, backup }) {
+function collectWarnings({ resource, appDir, preflight, backup, backupRoot }) {
   const warnings = []
   if (preflight.physicalPath !== '' && preflight.physicalPath !== appDir) {
     warnings.push(`The app directory is a symlink to ${preflight.physicalPath}.`)
@@ -220,10 +257,32 @@ function collectWarnings({ resource, appDir, preflight, backup }) {
   for (const warning of remotePathWarnings(appDir)) {
     if (!warnings.includes(warning)) warnings.push(warning)
   }
+  const root = typeof backupRoot === 'string' && backupRoot !== '' ? backupRoot : DEFAULT_BACKUP_ROOT
+  const backupUnderRoot = backup.enabled && backup.dir !== '' && isInside(root, backup.dir)
   if (backup.enabled && backup.dir !== '') {
-    for (const warning of remotePathWarnings(backup.dir)) {
-      const text = `Backup: ${warning}`
-      if (!warnings.includes(text)) warnings.push(text)
+    if (backupUnderRoot) {
+      warnings.push(
+        `Backups are written under ${root} (/tmp). They are cleared on reboot, so they only cover the rollback window right after a deploy; an older archive may be gone.`,
+      )
+    } else {
+      for (const warning of remotePathWarnings(backup.dir)) {
+        const text = `Backup: ${warning}`
+        if (!warnings.includes(text)) warnings.push(text)
+      }
+      const legacy = legacyBackupDir({ appDir, name: resource && resource.name })
+      if (typeof legacy === 'string' && backup.dir.startsWith(`${path.posix.dirname(legacy)}/`)) {
+        warnings.push(
+          `Backups are stored next to the app directory (${backup.dir}); set the backup directory to ${root} to keep deploy directories clean.`,
+        )
+      }
+    }
+  }
+  if (backup.enabled && Number.isFinite(preflight.backupFreeKB)) {
+    const needed = Math.ceil(preflight.sizeKB * 1.2) + BACKUP_HEADROOM_KB
+    if (preflight.backupFreeKB >= needed && preflight.backupFreeKB < needed * SPACE_TIGHT_FACTOR) {
+      warnings.push(
+        `The backup filesystem has only ${preflight.backupFreeKB} KB free (needs about ${needed} KB per archive); /tmp is often a small tmpfs.`,
+      )
     }
   }
   return warnings
@@ -236,8 +295,8 @@ function collectWarnings({ resource, appDir, preflight, backup }) {
  */
 function buildSummary({ resourceName, serverName, appDir, updateCommand, backup }) {
   const command = cut(updateCommand, 300)
-  const backupEn = backup.enabled ? `Back up to ${backup.file} first. ` : 'Backup is disabled. '
-  const backupZh = backup.enabled ? `先备份到 ${backup.file}。` : '未启用备份。'
+  const backupEn = backup.enabled ? `Back up to ${backup.file} first (cleared on reboot). ` : 'Backup is disabled. '
+  const backupZh = backup.enabled ? `先备份到 ${backup.file}（重启后会被清空）。` : '未启用备份。'
   return {
     en: `Update "${resourceName}" on ${serverName} in ${appDir}. ${backupEn}Then run: ${command}`,
     zh: `在 ${serverName} 上更新 ${resourceName}（${appDir}）。${backupZh}随后执行：${command}`,
@@ -246,7 +305,7 @@ function buildSummary({ resourceName, serverName, appDir, updateCommand, backup 
 
 /**
  * Create the update service.
- * @param {{ ssh: object, resources: object, history: object, now?: () => number }} options - services.
+ * @param {{ ssh: object, resources: object, history: object, now?: () => number, backupRoot?: string }} options - services.
  * @returns {{
  *   plan: Function,
  *   peekPlan: Function,
@@ -255,7 +314,7 @@ function buildSummary({ resourceName, serverName, appDir, updateCommand, backup 
  *   resolveRollbackTarget: Function,
  * }} update service.
  */
-export function createUpdateService({ ssh, resources, history, now = () => Date.now() } = {}) {
+export function createUpdateService({ ssh, resources, history, now = () => Date.now(), backupRoot = DEFAULT_BACKUP_ROOT } = {}) {
   if (!ssh || typeof ssh.exec !== 'function') throw new TypeError('createUpdateService: ssh client is required')
   if (!resources || typeof resources.get !== 'function' || typeof resources.find !== 'function') {
     throw new TypeError('createUpdateService: resources store is required')
@@ -263,6 +322,7 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
   if (!history || typeof history.append !== 'function' || typeof history.list !== 'function') {
     throw new TypeError('createUpdateService: history store is required')
   }
+  const backupRootDir = validateRemotePath(backupRoot)
 
   /** @type {Map<string, object>} cached plans, insertion ordered. */
   const plans = new Map()
@@ -305,6 +365,11 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
 
   /**
    * Resolve the latest usable backup history entry for one resource.
+   *
+   * A recorded archive is accepted when it sits either in the resource's current
+   * backup directory or in the pre-`/tmp` directory next to the app directory,
+   * so history written by older releases stays rollbackable until it is purged.
+   *
    * @param {string | object} resourceQuery - resource id/name query or public view.
    * @param {string} [historyId] - explicit history entry.
    * @returns {object | undefined} rollback target.
@@ -320,42 +385,44 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
 
     let layout
     try {
-      layout = backupLayout({ appDir: resource.appDir, backupDir: resource.backupDir, name: resource.name, timestamp: now() })
+      layout = backupLayout({
+        appDir: resource.appDir,
+        backupDir: resource.backupDir,
+        name: resource.name,
+        timestamp: now(),
+        backupRoot: backupRootDir,
+      })
     } catch {
       return undefined
     }
+    const legacyDir = legacyBackupDir({ appDir: resource.appDir, name: resource.name })
+    const acceptedDirs = [layout.dir]
+    if (typeof legacyDir === 'string' && !acceptedDirs.includes(legacyDir)) acceptedDirs.push(legacyDir)
+    /**
+     * Whether one recorded archive belongs to this resource.
+     * @param {object} candidate - history entry.
+     * @returns {boolean} usability.
+     */
+    const usable = (candidate) =>
+      candidate.action === 'apply' &&
+      typeof candidate.backupPath === 'string' &&
+      candidate.backupPath !== '' &&
+      acceptedDirs.some((dir) => candidate.backupPath.startsWith(`${dir}/`))
 
     /** @type {object | undefined} */
     let entry
     if (typeof historyId === 'string' && historyId !== '') {
       const candidate = history.get(historyId)
-      if (
-        candidate &&
-        candidate.resourceId === resource.id &&
-        candidate.action === 'apply' &&
-        typeof candidate.backupPath === 'string' &&
-        candidate.backupPath !== '' &&
-        candidate.backupPath.startsWith(`${layout.dir}/`)
-      ) {
-        entry = candidate
-      }
+      if (candidate && candidate.resourceId === resource.id && usable(candidate)) entry = candidate
     } else {
-      entry = history
-        .list({ resourceId: resource.id, limit: 200 })
-        .find(
-          (candidate) =>
-            candidate.action === 'apply' &&
-            typeof candidate.backupPath === 'string' &&
-            candidate.backupPath !== '' &&
-            candidate.backupPath.startsWith(`${layout.dir}/`),
-        )
+      entry = history.list({ resourceId: resource.id, limit: 200 }).find((candidate) => usable(candidate))
     }
     if (!entry || typeof entry.backupPath !== 'string' || entry.backupPath === '') return undefined
     return {
       resource,
       entry,
       backupPath: entry.backupPath,
-      backupDir: layout.dir,
+      backupDir: path.posix.dirname(entry.backupPath),
       parent: layout.parent,
     }
   }
@@ -440,12 +507,13 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
     if (typeof resource.serverId !== 'string' || resource.serverId === '') throw invalid('资源缺少服务器')
     const appDir = validateRemotePath(resource.appDir)
     const preflightTimeout = clampInt(timeoutMs, DEFAULT_PREFLIGHT_TIMEOUT_MS, MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
-    const layout = backupLayout({ appDir, backupDir: resource.backupDir, name: resource.name, timestamp: now() })
-    const preflight = await runPreflight(ssh, account, appDir, preflightTimeout)
+    const layout = backupLayout({ appDir, backupDir: resource.backupDir, name: resource.name, timestamp: now(), backupRoot: backupRootDir })
+    const backupEnabled = resource.backupEnabled !== false
+    const preflight = await runPreflight(ssh, account, appDir, preflightTimeout, backupEnabled ? layout.dir : appDir)
     const updateCommand = typeof resource.updateCommand === 'string' ? resource.updateCommand.trim() : ''
-    const backup = { enabled: resource.backupEnabled !== false, dir: layout.dir, file: layout.file }
+    const backup = { enabled: backupEnabled, dir: layout.dir, file: layout.file }
     const blockers = collectBlockers({ appDir, preflight, updateCommand, backup })
-    const warnings = collectWarnings({ resource, appDir, preflight, backup })
+    const warnings = collectWarnings({ resource, appDir, preflight, backup, backupRoot: backupRootDir })
 
     const restartCommand = typeof resource.restartCommand === 'string' ? resource.restartCommand.trim() : ''
     const verifyCommand = typeof resource.verifyCommand === 'string' ? resource.verifyCommand.trim() : ''
@@ -458,7 +526,14 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
       steps.push({
         id: 'backup',
         title: 'Back up the current directory',
-        detail: cut(`mkdir -p ${layout.dir} && tar -C ${backupParent} -czf ${layout.file} ./${backupBase}`, 500),
+        detail: cut(`mkdir -p ${layout.dir} && tar -C ${backupParent} -czf ${layout.file}${PARTIAL_SUFFIX} ./${backupBase} && mv ${layout.file}${PARTIAL_SUFFIX} ${layout.file}`, 500),
+      })
+      // Pruning runs right after the new archive lands, so a failed update still
+      // leaves the backup directory bounded instead of accumulating forever.
+      steps.push({
+        id: 'prune',
+        title: 'Prune old backups',
+        detail: `Keep the newest ${backupKeep} backup archives in ${layout.dir}.`,
       })
     }
     steps.push({ id: 'update', title: 'Run the update command', detail: cut(`cd ${appDir} && bash -lc ${shQuote(updateCommand)}`, 500) })
@@ -467,9 +542,6 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
     }
     if (verifyCommand !== '') {
       steps.push({ id: 'verify', title: 'Verify the deployment', detail: cut(`cd ${appDir} && bash -lc ${shQuote(verifyCommand)}`, 500) })
-    }
-    if (backup.enabled) {
-      steps.push({ id: 'prune', title: 'Prune old backups', detail: `Keep the newest ${backupKeep} backup archives in ${layout.dir}.` })
     }
 
     const createdAt = now()
@@ -626,7 +698,13 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
       let preflight
       const preflightStarted = now()
       try {
-        preflight = await runPreflight(ssh, account, plan.appDir, Math.min(timeoutMs, DEFAULT_PREFLIGHT_TIMEOUT_MS))
+        preflight = await runPreflight(
+          ssh,
+          account,
+          plan.appDir,
+          Math.min(timeoutMs, DEFAULT_PREFLIGHT_TIMEOUT_MS),
+          plan.backup && plan.backup.enabled ? plan.backup.dir : plan.appDir,
+        )
       } catch (error) {
         steps.push({
           id: 'preflight',
@@ -676,14 +754,41 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
 
       if (plan.backup.enabled) {
         backupPath = plan.backup.file
+        const partial = `${plan.backup.file}${PARTIAL_SUFFIX}`
+        // The archive is written under a `.partial` name and only renamed once it
+        // is complete, so an interrupted backup can never be picked as a rollback
+        // source and the prune pattern never counts half an archive.
         const command = [
           `mkdir -p ${shQuote(plan.backup.dir)}`,
-          `tar -C ${shQuote(parent)} -czf ${shQuote(plan.backup.file)} ${shQuote(`./${baseName}`)}`,
-          `test -s ${shQuote(plan.backup.file)}`,
+          `rm -f ${shQuote(partial)}`,
+          `tar -C ${shQuote(parent)} -czf ${shQuote(partial)} ${shQuote(`./${baseName}`)}`,
+          `test -s ${shQuote(partial)}`,
+          `mv -f ${shQuote(partial)} ${shQuote(plan.backup.file)}`,
         ].join(' && ')
         const step = await runCommandStep(account, { id: 'backup', title: 'Back up the current directory', command }, timeoutMs)
         steps.push(step)
-        if (step.status !== 'success') return await finish('failed', '备份失败，更新未执行；备份文件（如有）已保留。')
+        if (step.status !== 'success') {
+          // Best effort: never leave a partial archive behind, but do not let the
+          // cleanup failure mask the backup failure itself.
+          await runCommandStep(
+            account,
+            { id: 'backup-cleanup', title: 'Remove the partial archive', command: `rm -f ${shQuote(partial)}` },
+            timeoutMs,
+          ).then((cleanupStep) => steps.push(cleanupStep))
+          return await finish('failed', '备份失败，更新未执行；未完成的归档已清理。')
+        }
+        const keep = clampInt(resource.backupKeep, 5, 1, 50)
+        const segment = safeSegment(plan.resourceName)
+        const pattern = `${shQuote(`${plan.backup.dir}/${segment}-`)}*.tar.gz`
+        const pruneCommand = [
+          `rm -f ${shQuote(`${plan.backup.dir}/${segment}-`)}*${PARTIAL_SUFFIX}`,
+          `ls -1 ${pattern} 2>/dev/null | sort -r | tail -n +${keep + 1} | while IFS= read -r __f; do rm -f "$__f"; done`,
+        ].join('; ')
+        // Pruning happens before the update runs: a failed update must not leave
+        // the backup directory growing forever.
+        const pruneStep = await runCommandStep(account, { id: 'prune', title: 'Prune old backups', command: pruneCommand }, timeoutMs)
+        steps.push(pruneStep)
+        if (pruneStep.status !== 'success') return await finish('failed', '清理旧备份失败，更新未执行。')
       }
 
       const updateStep = await runCommandStep(
@@ -724,16 +829,6 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
         )
         steps.push(verifyStep)
         if (verifyStep.status !== 'success') return await finish('partial', '更新已执行，但校验命令失败。')
-      }
-
-      if (plan.backup.enabled) {
-        const keep = clampInt(resource.backupKeep, 5, 1, 50)
-        const segment = safeSegment(plan.resourceName)
-        const pattern = `${shQuote(`${plan.backup.dir}/${segment}-`)}*.tar.gz`
-        const command = `ls -1 ${pattern} 2>/dev/null | sort -r | tail -n +${keep + 1} | while IFS= read -r __f; do rm -f "$__f"; done`
-        const pruneStep = await runCommandStep(account, { id: 'prune', title: 'Prune old backups', command }, timeoutMs)
-        steps.push(pruneStep)
-        if (pruneStep.status !== 'success') return await finish('partial', '更新完成，但清理旧备份失败。')
       }
 
       return await finish('success', '更新完成。')
@@ -881,6 +976,31 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
         steps.push(verifyStep)
         if (verifyStep.status !== 'success') return await finish('partial', '目录已回滚，但校验命令失败。')
       }
+
+      // The moved-aside copy is the deeper safety net for this one operation, not
+      // an archive of record: after a fully successful rollback only the newest
+      // copy is kept, so repeated rollbacks stop littering the app parent.
+      // The moved-aside copy is the deeper safety net for this one operation, not
+      // an archive of record: after a fully successful rollback only the snapshot
+      // produced by this run survives, so repeated rollbacks stop littering the
+      // app directory's parent.
+      const keepName = path.posix.basename(previousDir)
+      const baseNameForSnapshots = path.posix.basename(resource.appDir)
+      const snapshotPrune = [
+        `cd ${shQuote(target.parent)}`,
+        `for __d in ${shQuote(`${baseNameForSnapshots}.ssh-helper-before-rollback-`)}*; do`,
+        '  [ -d "$__d" ] || continue',
+        `  [ "$__d" = ${shQuote(keepName)} ] && continue`,
+        '  rm -rf "$__d"',
+        'done',
+      ].join('\n')
+      const snapshotStep = await runCommandStep(
+        account,
+        { id: 'prune-snapshots', title: 'Prune old pre-rollback snapshots', command: snapshotPrune },
+        timeoutMs,
+      )
+      steps.push(snapshotStep)
+      if (snapshotStep.status !== 'success') return await finish('partial', '目录已回滚，但清理旧的预回滚快照失败。')
 
       return await finish('success', `回滚完成；原目录已移动到 ${previousDir}。`)
     } catch (error) {

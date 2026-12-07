@@ -1,14 +1,16 @@
 /**
  * Agent tools for dsh-ssh-helper.
  *
- * Exactly seven tools are registered:
+ * Exactly eight tools are registered:
  * - `ssh_helper_accounts` lists/test SSH accounts without exposing credentials;
  * - `ssh_helper_discover` scans/inspects deployment directories (read-only);
  * - `ssh_helper_resources` manages the resource catalogue and history;
  * - `ssh_helper_update_plan` builds a read-only, approval-ready plan;
  * - `ssh_helper_update_apply` executes a plan (guarded by `tools/pre-execute`);
  * - `ssh_helper_update_rollback` restores a backup (guarded the same way);
- * - `ssh_helper_upload` pushes one local file over SFTP (guarded the same way).
+ * - `ssh_helper_upload` pushes one local file over SFTP (guarded the same way);
+ * - `ssh_helper_backups` lists backup archives (read-only) and prunes/deletes them
+ *   (guarded the same way).
  *
  * There is deliberately no generic remote-exec tool and no `confirm`, `force`
  * or `skip_approval` parameter anywhere.
@@ -233,11 +235,12 @@ const PREFLIGHT_SCHEMA = {
     physicalPath: { type: 'string' },
     sizeKB: { type: 'number' },
     freeKB: { type: 'number' },
+    backupFreeKB: { type: 'number' },
     markers: { type: 'array', items: { type: 'string' } },
     git: { oneOf: [GIT_SCHEMA, { type: 'null' }] },
     serviceUnits: { type: 'array', items: { type: 'string' } },
   },
-  required: ['exists', 'writable', 'physicalPath', 'sizeKB', 'freeKB', 'markers', 'git', 'serviceUnits'],
+  required: ['exists', 'writable', 'physicalPath', 'sizeKB', 'freeKB', 'backupFreeKB', 'markers', 'git', 'serviceUnits'],
 }
 
 /** Backup schema. */
@@ -367,6 +370,78 @@ const HISTORY_OUTPUT_SCHEMA = {
     ...HISTORY_ENTRY_SCHEMA.properties,
     message: { type: 'string' },
   },
+}
+
+/** Backup maintenance output schema (listing or cleanup outcome). */
+const BACKUPS_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    action: { type: 'string' },
+    scope: { type: 'string' },
+    resourceId: { type: 'string' },
+    resourceName: { type: 'string' },
+    serverId: { type: 'string' },
+    serverName: { type: 'string' },
+    appDir: { type: 'string' },
+    dir: { type: 'string' },
+    archives: { type: 'array', items: { type: 'string' } },
+    totalKB: { type: 'number' },
+    legacyDir: { type: 'string' },
+    legacyExists: { type: 'boolean' },
+    legacyArchives: { type: 'array', items: { type: 'string' } },
+    legacyTotalKB: { type: 'number' },
+    dirs: { type: 'array', items: { type: 'string' } },
+    keep: { type: 'number' },
+    exitCode: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+    success: { type: 'boolean' },
+    stdoutTail: { type: 'string' },
+    stderrTail: { type: 'string' },
+    message: { type: 'string' },
+  },
+}
+
+/**
+ * Render the backups tool result.
+ * @param {object} args - tool arguments.
+ * @param {object} value - tool result.
+ * @returns {{ type: 'text', text: string }[]} content.
+ */
+function renderBackups(args, value) {
+  try {
+    if (!value || typeof value !== 'object') return textContent('No backup information is available.')
+    if (typeof value.message === 'string' && value.message !== '' && !Array.isArray(value.archives)) {
+      return textContent(value.message)
+    }
+    if (value.action !== 'list' && Array.isArray(value.dirs)) {
+      const lines = [
+        `${textOf(value.action).toUpperCase()} ${value.success === true ? 'succeeded' : 'failed'} — ${textOf(value.resourceName)} on ${textOf(value.serverName)}`,
+        ...value.dirs.map((dir) => `- ${textOf(dir)}`),
+      ]
+      if (typeof value.keep === 'number' && value.keep > 0) lines.push(`kept the newest ${value.keep} archives`)
+      if (textOf(value.stderrTail) !== '') lines.push(`stderr: ${tailText(value.stderrTail)}`)
+      if (textOf(value.message) !== '') lines.push(String(value.message))
+      return textContent(lines.join('\n'))
+    }
+    const lines = [
+      `Backups for ${textOf(value.resourceName)}`,
+      `directory: ${textOf(value.dir)}`,
+    ]
+    const archives = Array.isArray(value.archives) ? value.archives : []
+    if (archives.length === 0) lines.push('- (no archives)')
+    else for (const name of archives) lines.push(`- ${textOf(name)}`)
+    lines.push(`size: ${numberOf(value.totalKB, 0)} KB`)
+    if (textOf(value.legacyDir) !== '') {
+      lines.push(`legacy directory: ${textOf(value.legacyDir)} (${value.legacyExists === true ? 'exists' : 'missing'})`)
+      const legacy = Array.isArray(value.legacyArchives) ? value.legacyArchives : []
+      if (legacy.length === 0) lines.push('- (no legacy archives)')
+      else for (const name of legacy) lines.push(`- ${textOf(name)}`)
+      lines.push(`legacy size: ${numberOf(value.legacyTotalKB, 0)} KB`)
+    }
+    lines.push('', 'Use action="purge" or action="prune" to delete archives; both require approval.')
+    return textContent(lines.join('\n'))
+  } catch {
+    return textContent('Backup information is unavailable.')
+  }
 }
 
 /**
@@ -535,6 +610,12 @@ function renderPlan(args, value) {
     ]
     if (plan.backup && typeof plan.backup === 'object') {
       lines.push(`backup: ${plan.backup.enabled === true ? textOf(plan.backup.file) : 'disabled'}`)
+    }
+    if (plan.preflight && typeof plan.preflight === 'object') {
+      lines.push(`free space: ${numberOf(plan.preflight.freeKB, 0)} KB (app filesystem)`)
+      if (numberOf(plan.preflight.backupFreeKB, -1) >= 0) {
+        lines.push(`free space: ${numberOf(plan.preflight.backupFreeKB, 0)} KB (backup filesystem, cleared on reboot)`)
+      }
     }
     if (typeof plan.restartCommand === 'string' && plan.restartCommand !== '') lines.push(`restart command: ${plan.restartCommand}`)
     if (typeof plan.verifyCommand === 'string' && plan.verifyCommand !== '') lines.push(`verify command: ${plan.verifyCommand}`)
@@ -1030,10 +1111,85 @@ function uploadTool({ accounts, upload }) {
 }
 
 /**
+ * Build the `ssh_helper_backups` tool.
+ *
+ * `action: "list"` is read-only and ungated; `prune` (keep the newest N) and
+ * `purge` (delete everything for one resource) delete archives, so the gate
+ * turns them into an approval prompt. The directories that may be touched are
+ * derived from the resource by `host/backups.js`; the caller never passes a path.
+ *
+ * @param {{ accounts: object, resources: object, backups: object }} services - services.
+ * @returns {object} tool definition.
+ */
+function backupsTool({ accounts, resources, backups }) {
+  return {
+    name: 'ssh_helper_backups',
+    description:
+      'Inspect or clean up the backup archives of one deployment resource. action="list" is read-only and reports the current backup directory (default /tmp/ssh-helper-backups/<resource>, cleared on reboot) and the legacy .ssh-helper-backups directory next to the app. action="prune" keeps the newest N archives, action="purge" deletes every archive for the resource; scope selects current, legacy or both. prune and purge always ask the user for approval.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'prune', 'purge'], description: 'list archives, prune to keep N, or purge all' },
+        resource: { type: 'string', description: 'Resource id or name' },
+        scope: { type: 'string', enum: ['current', 'legacy', 'both'], description: 'Which backup location to act on (default current)' },
+        keep: { type: 'number', description: 'For prune: archives to keep, 1-50 (default: the resource setting)' },
+        timeout_seconds: { type: 'number', description: 'Command timeout in seconds (30-3600, default 600)' },
+      },
+      required: ['action', 'resource'],
+    },
+    output: { schema: BACKUPS_OUTPUT_SCHEMA, render: renderBackups },
+    presentCall: (args) => ({
+      card: 'generic',
+      title: `${textOf(args && args.action) || 'list'} backups for ${textOf(args && args.resource) || 'resource'}`,
+      kind: 'other',
+    }),
+    isConcurrencySafe: (args) => args && args.action === 'list',
+    timeoutMs: 3_600_000,
+    async execute(args, exec) {
+      try {
+        const query = args && typeof args.resource === 'string' ? args.resource.trim() : ''
+        if (query === '') return { message: '缺少资源参数：请提供资源 id 或名称' }
+        const resource = resources.find(query)
+        if (!resource) return { message: `未找到资源 "${query}"` }
+        const account = accounts.getSecretRecord(resource.serverId)
+        if (!account) return { message: `资源 "${resource.name}" 关联的账户不存在` }
+        const action = args && typeof args.action === 'string' ? args.action.trim() : 'list'
+        const agentId = exec && exec.agent ? exec.agent.id : undefined
+        let target
+        try {
+          target = backups.resolve({
+            resource,
+            action,
+            scope: args && args.scope,
+            keep: args && args.keep,
+            timeoutSeconds: args && args.timeout_seconds,
+          })
+        } catch (error) {
+          return { message: errorMessage(error) || '备份参数无效' }
+        }
+        if (target.action !== 'list') {
+          // The gate pins the target it described to the operator; the body must
+          // execute that pinned target and never re-resolve it.
+          const pinned = typeof backups.peek === 'function' ? backups.peek(agentId, resource.id) : undefined
+          if (pinned && pinned.action === target.action && typeof backups.clear === 'function') {
+            target = pinned
+            backups.clear(agentId, resource.id)
+          }
+        }
+        return await backups.execute(account, target)
+      } catch (error) {
+        return { message: errorMessage(error) || '备份操作失败' }
+      }
+    },
+  }
+}
+
+/**
  * Register the agent tools.
  *
- * The three remote-write tools (`ssh_helper_update_apply`,
- * `ssh_helper_update_rollback`, `ssh_helper_upload`) are registered only when
+ * The remote-write tools (`ssh_helper_update_apply`,
+ * `ssh_helper_update_rollback`, `ssh_helper_upload`, and `ssh_helper_backups`,
+ * whose prune/purge actions delete archives) are registered only when
  * `allowWrites` is true. The host entry point passes `false` when the approval
  * gate could not be mounted, because a write tool without a gate is a write
  * with no approval: the DSH `tools/pre-execute` waterfall defaults to
@@ -1041,14 +1197,14 @@ function uploadTool({ accounts, upload }) {
  * keeps the read-only tools usable while never shipping an unguarded writer.
  *
  * @param {object} ctx - host plugin context (`tools` service).
- * @param {{ accounts: object, resources: object, history: object, ssh: object, discover: object, update: object, upload: object, allowWrites?: boolean }} services - services.
+ * @param {{ accounts: object, resources: object, history: object, ssh: object, discover: object, update: object, upload: object, backups?: object, allowWrites?: boolean }} services - services.
  * @returns {(() => void)[]} tool disposers.
  */
 export function registerTools(ctx, services = {}) {
   if (!ctx || !ctx.tools || typeof ctx.tools.register !== 'function') {
     throw new Error('dsh-ssh-helper: tools service is unavailable')
   }
-  const { accounts, resources, history, ssh, discover, update, upload } = services
+  const { accounts, resources, history, ssh, discover, update, upload, backups } = services
   if (!accounts || !resources || !history || !ssh || !discover || !update || !upload) {
     throw new Error('dsh-ssh-helper: tool services are unavailable')
   }
@@ -1068,7 +1224,12 @@ export function registerTools(ctx, services = {}) {
     resourcesTool({ accounts, resources, history }),
     planTool({ accounts, resources, update }),
   ]
-  if (allowWrites) definitions.push(applyTool({ accounts, update }), rollbackTool({ accounts, resources, update }), uploadTool({ accounts, upload }))
+  if (allowWrites) {
+    definitions.push(applyTool({ accounts, update }), rollbackTool({ accounts, resources, update }), uploadTool({ accounts, upload }))
+    // The cleanup tool deletes archives, so it is a writer: without a mounted
+    // gate it would be an unguarded delete and must not be registered.
+    if (backups) definitions.push(backupsTool({ accounts, resources, backups }))
+  }
   const disposers = []
   for (const definition of definitions) {
     try {

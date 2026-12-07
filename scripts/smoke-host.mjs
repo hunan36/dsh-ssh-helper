@@ -17,7 +17,7 @@ import { buildScanCommand, parseInspectOutput, parseScanOutput } from '../host/d
 import { createUpdateGate } from '../host/gate.js'
 import { createHistoryStore } from '../host/history.js'
 import { createResourceStore } from '../host/resources.js'
-import { backupLayout, shQuote, validateRemotePath } from '../host/shell.js'
+import { backupLayout, legacyBackupDir, shQuote, validateRemotePath } from '../host/shell.js'
 import { createUpdateService } from '../host/update.js'
 
 const preflight = [
@@ -41,6 +41,8 @@ const preflight = [
   '###UNITS',
   'smoke-app.service loaded active running Smoke',
   '###FREE_KB',
+  '1048576',
+  '###BACKUP_FREE_KB',
   '1048576',
 ].join('\n')
 
@@ -84,7 +86,8 @@ try {
   assert.equal(shQuote("a'b"), "'a'\\''b'")
   assert.equal(validateRemotePath('/opt/smoke-app/'), '/opt/smoke-app')
   assert.throws(() => validateRemotePath('/etc'), (error) => error.code === 'invalid-path')
-  assert.equal(backupLayout({ appDir: '/opt/smoke-app', name: 'smoke-app', timestamp: 0 }).dir, '/opt/.ssh-helper-backups/smoke-app')
+  assert.equal(backupLayout({ appDir: '/opt/smoke-app', name: 'smoke-app', timestamp: 0 }).dir, '/tmp/ssh-helper-backups/smoke-app')
+  assert.equal(legacyBackupDir({ appDir: '/opt/smoke-app', name: 'smoke-app' }), '/opt/.ssh-helper-backups/smoke-app')
   assert.ok(buildScanCommand({ roots: ['/opt'], maxDepth: 2, limit: 5 }).includes('###FIND'))
   assert.equal(parseScanOutput('###OS\nLinux\n###USER\nroot\n###FIND\n/opt/x/package.json\n').candidates[0].path, '/opt/x')
   assert.equal(parseInspectOutput(preflight).markers.includes('.git'), true)
@@ -94,6 +97,8 @@ try {
   const plan = await update.plan(record, resource, { agentId: 'smoke-agent' })
   assert.deepEqual(plan.blockers, [])
   assert.equal(plan.steps.some((step) => step.id === 'backup'), true)
+  assert.equal(plan.backup.dir, '/tmp/ssh-helper-backups/smoke-app')
+  assert.equal(plan.steps.findIndex((step) => step.id === 'prune') < plan.steps.findIndex((step) => step.id === 'update'), true)
 
   const gate = createUpdateGate({ update, resources })
   const decision = await gate({ name: 'ssh_helper_update_apply', arguments: { plan_id: plan.id }, agent: { id: 'smoke-agent' } }, () => 'NEXT')

@@ -8,11 +8,12 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { createAccountStore } from '../host/accounts.js'
+import { createBackupsService } from '../host/backups.js'
 import { createDiscoverService } from '../host/discover.js'
 import { createUpdateGate } from '../host/gate.js'
 import { createHistoryStore } from '../host/history.js'
@@ -67,9 +68,14 @@ async function createHarness() {
   })
   const ssh = createSshClient()
   const discover = createDiscoverService({ ssh })
-  const update = createUpdateService({ ssh, resources, history })
+  // Keep the default /tmp root out of the real filesystem: an e2e run must not
+  // leave archives (or a shared /tmp/ssh-helper-backups tree) on the test host.
+  const backupRoot = path.join(root, 'backups')
+  mkdirSync(backupRoot, { recursive: true })
+  const update = createUpdateService({ ssh, resources, history, backupRoot })
   const upload = createUploadService({ ssh, accounts, resources, history })
-  const gate = createUpdateGate({ update, upload, resources })
+  const backups = createBackupsService({ ssh, backupRoot })
+  const gate = createUpdateGate({ update, upload, resources, backups })
   const resource = await resources.save({
     name: 'web-api',
     serverId: account.id,
@@ -95,6 +101,8 @@ async function createHarness() {
     discover,
     update,
     upload,
+    backups,
+    backupRoot,
     gate,
     account,
     record: accounts.getSecretRecord(account.id),
@@ -312,6 +320,53 @@ test('E2E upload rejects a missing local file and an invalid remote path', async
       await harness.gate({ name: 'ssh_helper_upload', arguments: { server: harness.account.id, local_path: '/nope/missing.tgz', remote_path: '/tmp/x.tgz' } }, next),
       'NEXT',
     )
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+test('E2E every backup lands under the configured root and repeated rollbacks keep one snapshot', async () => {
+  const harness = await createHarness()
+  try {
+    const first = await harness.update.plan(harness.record, harness.resource, { agentId: 'agent-e2e' })
+    assert.deepEqual(first.blockers, [])
+    assert.equal(first.backup.dir, path.join(harness.backupRoot, 'web-api'))
+    const applied = await harness.update.apply(harness.record, first.id, 'agent-e2e')
+    assert.equal(applied.status, 'success')
+    assert.ok(statSync(first.backup.file).size > 0)
+    assert.equal(existsSync(path.join(harness.workspace, '.ssh-helper-backups')), false, 'nothing may land next to the app')
+
+    // Two rollbacks in a row must leave exactly one pre-rollback snapshot.
+    await harness.update.rollback(harness.record, harness.resource.name, {})
+    const snapshotsAfterFirst = readdirSync(harness.workspace).filter((name) => name.startsWith('web-api.ssh-helper-before-rollback-'))
+    assert.equal(snapshotsAfterFirst.length, 1)
+
+    const second = await harness.update.plan(harness.record, harness.resources.get(harness.resource.id), { agentId: 'agent-e2e' })
+    await harness.update.apply(harness.record, second.id, 'agent-e2e')
+    await harness.update.rollback(harness.record, harness.resource.name, {})
+    const snapshotsAfterSecond = readdirSync(harness.workspace).filter((name) => name.startsWith('web-api.ssh-helper-before-rollback-'))
+    // Timestamps have second granularity, so the two snapshots may share a name;
+    // what matters is that repeated rollbacks never accumulate.
+    assert.equal(snapshotsAfterSecond.length, 1, JSON.stringify(snapshotsAfterSecond))
+    assert.match(snapshotsAfterSecond[0], /^web-api\.ssh-helper-before-rollback-\d{8}T\d{6}Z$/)
+  } finally {
+    await harness.cleanup()
+  }
+})
+
+test('E2E backup listing reports the current root and the legacy directory', async () => {
+  const harness = await createHarness()
+  try {
+    const plan = await harness.update.plan(harness.record, harness.resource, { agentId: 'agent-e2e' })
+    await harness.update.apply(harness.record, plan.id, 'agent-e2e')
+
+    const target = harness.backups.resolve({ resource: harness.resources.get(harness.resource.id), action: 'list', scope: 'both' })
+    const listed = await harness.backups.list(harness.record, target)
+    assert.equal(listed.dir, plan.backup.dir)
+    assert.equal(listed.archives.length, 1)
+    assert.match(listed.archives[0], /^web-api-\d{8}T\d{6}Z\.tar\.gz$/)
+    assert.equal(listed.legacyDir, path.join(harness.workspace, '.ssh-helper-backups', 'web-api'))
+    assert.equal(listed.legacyExists, false)
   } finally {
     await harness.cleanup()
   }

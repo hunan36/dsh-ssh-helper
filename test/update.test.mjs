@@ -29,6 +29,7 @@ function preflightOutput(options = {}) {
   const git = options.git === undefined ? { remote: 'origin', branch: 'main', commit: 'abc', dirty: false } : options.git
   const units = options.units === undefined ? ['app.service loaded active running App'] : options.units
   const freeKB = options.freeKB === undefined ? 1024 * 1024 : options.freeKB
+  const backupFreeKB = options.backupFreeKB === undefined ? freeKB : options.backupFreeKB
   const lines = [
     '###PATH_EXISTS',
     exists ? 'yes' : 'no',
@@ -47,7 +48,7 @@ function preflightOutput(options = {}) {
   if (git) {
     lines.push(`remote=${git.remote}`, `branch=${git.branch}`, `commit=${git.commit}`, `dirty=${git.dirty ? 1 : 0}`)
   }
-  lines.push('###UNITS', ...units, '###FREE_KB', String(freeKB), '')
+  lines.push('###UNITS', ...units, '###FREE_KB', String(freeKB), '###BACKUP_FREE_KB', String(backupFreeKB), '')
   return lines.join('\n')
 }
 
@@ -142,14 +143,16 @@ test('plan runs read-only preflight and returns the contract shape', async () =>
     assert.equal(plan.restartCommand, 'echo restart')
     assert.equal(plan.verifyCommand, 'echo verify')
     assert.equal(plan.backup.enabled, true)
-    assert.match(plan.backup.dir, /^\/opt\/\.ssh-helper-backups\/web-api$/)
-    assert.match(plan.backup.file, /web-api-\d{8}T\d{6}Z\.tar\.gz$/)
+    assert.equal(plan.backup.dir, '/tmp/ssh-helper-backups/web-api')
+    assert.match(plan.backup.file, /^\/tmp\/ssh-helper-backups\/web-api\/web-api-\d{8}T\d{6}Z\.tar\.gz$/)
     assert.deepEqual(plan.blockers, [])
-    assert.deepEqual(plan.warnings, [])
-    assert.deepEqual(plan.steps.map((step) => step.id), ['preflight', 'backup', 'update', 'restart', 'verify', 'prune'])
+    assert.equal(plan.warnings.length, 1)
+    assert.match(plan.warnings[0], /cleared on reboot/)
+    assert.deepEqual(plan.steps.map((step) => step.id), ['preflight', 'backup', 'prune', 'update', 'restart', 'verify'])
     assert.equal(plan.preflight.exists, true)
     assert.equal(plan.preflight.writable, true)
     assert.equal(plan.preflight.freeKB, 1024 * 1024)
+    assert.equal(plan.preflight.backupFreeKB, 1024 * 1024)
     assert.equal(typeof plan.summary.en, 'string')
     assert.equal(typeof plan.summary.zh, 'string')
     assert.ok(Date.parse(plan.expiresAt) > Date.parse(plan.createdAt))
@@ -159,6 +162,7 @@ test('plan runs read-only preflight and returns the contract shape', async () =>
     assert.equal(secretCalls.some((command) => command.includes('top-secret-password')), false)
     assert.equal(secretCalls[0].includes('###PATH_EXISTS'), true)
     assert.equal(secretCalls[0].includes('###FREE_KB'), true)
+    assert.equal(secretCalls[0].includes('###BACKUP_FREE_KB'), true)
   } finally {
     context.cleanup()
   }
@@ -244,7 +248,7 @@ test('apply backs up, updates, restarts, verifies, prunes and records history', 
     assert.equal(entry.resourceName, 'web-api')
     assert.equal(entry.serverName, 'Deploy Server')
     assert.equal(entry.backupPath, plan.backup.file)
-    assert.deepEqual(entry.steps.map((step) => step.id), ['preflight', 'backup', 'update', 'restart', 'verify', 'prune'])
+    assert.deepEqual(entry.steps.map((step) => step.id), ['preflight', 'backup', 'prune', 'update', 'restart', 'verify'])
     assert.equal(entry.steps.every((step) => step.status === 'success'), true)
     assert.equal(JSON.stringify(entry).includes('top-secret-password'), false)
 
@@ -283,7 +287,9 @@ test('apply failure keeps the backup, does not auto-rollback and records failed 
     assert.equal(entry.steps.some((step) => step.id === 'restart'), false)
     assert.equal(context.resources.get(context.resource.id).lastUpdateStatus, 'failed')
     const commands = ssh.calls.map((call) => call.command)
-    assert.equal(commands.some((command) => command.includes('mv ') || command.includes('tar -C') && command.includes('-xzf')), false)
+    // A failed update must never move the app aside or extract anything.
+    assert.equal(commands.some((command) => command.includes('-xzf')), false)
+    assert.equal(commands.some((command) => command.includes('.ssh-helper-before-rollback-')), false)
   } finally {
     context.cleanup()
   }
@@ -381,7 +387,7 @@ test('rollback restores the latest usable backup and records history', async () 
     assert.equal(entry.action, 'rollback')
     assert.equal(entry.status, 'success')
     assert.equal(entry.backupPath, backupPath)
-    assert.deepEqual(entry.steps.map((step) => step.id), ['backup-check', 'move-aside', 'extract', 'restart', 'verify'])
+    assert.deepEqual(entry.steps.map((step) => step.id), ['backup-check', 'move-aside', 'extract', 'restart', 'verify', 'prune-snapshots'])
     assert.equal(entry.steps.every((step) => step.status === 'success'), true)
     const commands = ssh.calls.map((call) => call.command)
     assert.ok(commands.some((command) => command.includes('mv ') && command.includes('.ssh-helper-before-rollback-')))
@@ -594,6 +600,194 @@ test('security: rollback restores the archive the operator approved, not a newer
     assert.ok(tarCommand, 'rollback must extract an archive')
     assert.ok(tarCommand.includes('20260101T000000Z'), 'the approved archive must be the one restored')
     assert.equal(tarCommand.includes('20261231T000000Z'), false)
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('plan blocks when the backup filesystem is too small for the archive', async () => {
+  const ssh = fakeSsh({ output: preflightOutput({ sizeKB: 100_000, freeKB: 50_000_000, backupFreeKB: 1024 }) })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    assert.equal(plan.preflight.backupFreeKB, 1024)
+    const blocker = plan.blockers.find((entry) => /disk space/i.test(entry))
+    assert.ok(blocker, JSON.stringify(plan.blockers))
+    assert.ok(blocker.includes('/tmp/ssh-helper-backups/web-api'))
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('plan warns when the backup filesystem is tight but sufficient', async () => {
+  const sizeKB = 1000
+  const needed = Math.ceil(sizeKB * 1.2) + 10 * 1024
+  const ssh = fakeSsh({ output: preflightOutput({ sizeKB, backupFreeKB: needed + 1 }) })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    assert.deepEqual(plan.blockers, [])
+    assert.ok(plan.warnings.some((warning) => /small tmpfs/i.test(warning)), JSON.stringify(plan.warnings))
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('apply writes the archive via a .partial name and prunes before updating', async () => {
+  const ssh = fakeSsh()
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    assert.equal(entry.status, 'success')
+    const commands = ssh.calls.map((call) => call.command)
+    const backupCommand = commands.find((command) => command.includes('tar -C') && command.includes('-czf'))
+    assert.ok(backupCommand, 'a backup must be taken')
+    assert.ok(backupCommand.includes(`${plan.backup.file}.partial`), backupCommand)
+    assert.ok(backupCommand.includes(`mv -f`), backupCommand)
+    assert.ok(backupCommand.includes(plan.backup.file))
+    const pruneIndex = commands.findIndex((command) => command.includes('tail -n +4'))
+    const updateIndex = commands.findIndex((command) => command.includes("bash -lc 'echo update'"))
+    assert.ok(pruneIndex >= 0 && updateIndex >= 0 && pruneIndex < updateIndex, 'prune must run before the update')
+    const pruneCommand = commands[pruneIndex]
+    assert.ok(pruneCommand.includes('.partial'), 'prune must clear abandoned partial archives')
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('a failed backup removes the partial archive and never updates', async () => {
+  const ssh = fakeSsh({
+    handler: (command) =>
+      command.includes('tar -C') && command.includes('-czf')
+        ? { exitCode: 2, signal: null, stdout: '', stderr: 'tar: no space left on device', durationMs: 1, truncated: false }
+        : undefined,
+  })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    assert.equal(entry.status, 'failed')
+    const ids = entry.steps.map((step) => step.id)
+    assert.deepEqual(ids, ['preflight', 'backup', 'backup-cleanup'])
+    assert.equal(entry.steps.find((step) => step.id === 'backup').status, 'failed')
+    const cleanup = entry.steps.find((step) => step.id === 'backup-cleanup')
+    assert.equal(cleanup.status, 'success')
+    const commands = ssh.calls.map((call) => call.command)
+    assert.equal(commands.some((command) => command.includes("bash -lc 'echo update'")), false)
+    assert.ok(commands.some((command) => command.startsWith(`rm -f`) && command.includes('.partial')))
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('a failed update still prunes older archives', async () => {
+  const ssh = fakeSsh({
+    handler: (command) =>
+      command.includes("bash -lc 'echo update'")
+        ? { exitCode: 1, signal: null, stdout: '', stderr: 'boom', durationMs: 1, truncated: false }
+        : undefined,
+  })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    assert.equal(entry.status, 'failed')
+    assert.deepEqual(entry.steps.map((step) => step.id), ['preflight', 'backup', 'prune', 'update'])
+    assert.equal(entry.steps.find((step) => step.id === 'prune').status, 'success')
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('rollback still resolves an archive recorded in the legacy backup directory', async () => {
+  const ssh = fakeSsh()
+  const context = await setup(ssh)
+  try {
+    const legacyPath = '/opt/.ssh-helper-backups/web-api/web-api-20260101T000000Z.tar.gz'
+    await context.history.append({
+      action: 'apply',
+      resourceId: context.resource.id,
+      resourceName: context.resource.name,
+      serverId: context.account.id,
+      serverName: context.account.name,
+      appDir: context.resource.appDir,
+      backupPath: legacyPath,
+      status: 'success',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      finishedAt: '2026-01-01T00:00:01.000Z',
+      durationMs: 1000,
+      steps: [],
+    })
+    const target = context.update.resolveRollbackTarget(context.resource.id)
+    assert.equal(target.backupPath, legacyPath)
+    assert.equal(target.backupDir, '/opt/.ssh-helper-backups/web-api')
+    const entry = await context.update.rollback(context.rawAccount, context.resource.id, { agentId: 'agent-a' })
+    assert.equal(entry.status, 'success')
+    assert.equal(entry.backupPath, legacyPath)
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('rollback prefers the newest usable archive across both directories', async () => {
+  const ssh = fakeSsh()
+  const context = await setup(ssh)
+  try {
+    const append = (backupPath, startedAt) =>
+      context.history.append({
+        action: 'apply',
+        resourceId: context.resource.id,
+        resourceName: context.resource.name,
+        serverId: context.account.id,
+        serverName: context.account.name,
+        appDir: context.resource.appDir,
+        backupPath,
+        status: 'success',
+        startedAt,
+        finishedAt: startedAt,
+        durationMs: 1,
+        steps: [],
+      })
+    await append('/opt/.ssh-helper-backups/web-api/web-api-20260101T000000Z.tar.gz', '2026-01-01T00:00:00.000Z')
+    await append('/tmp/ssh-helper-backups/web-api/web-api-20260202T000000Z.tar.gz', '2026-02-02T00:00:00.000Z')
+    const target = context.update.resolveRollbackTarget(context.resource.id)
+    assert.equal(target.backupPath, '/tmp/ssh-helper-backups/web-api/web-api-20260202T000000Z.tar.gz')
+    assert.equal(target.backupDir, '/tmp/ssh-helper-backups/web-api')
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('a successful rollback prunes older pre-rollback snapshots but keeps its own', async () => {
+  const ssh = fakeSsh()
+  const context = await setup(ssh)
+  try {
+    await context.history.append({
+      action: 'apply',
+      resourceId: context.resource.id,
+      resourceName: context.resource.name,
+      serverId: context.account.id,
+      serverName: context.account.name,
+      appDir: context.resource.appDir,
+      backupPath: '/tmp/ssh-helper-backups/web-api/web-api-20260101T000000Z.tar.gz',
+      status: 'success',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      finishedAt: '2026-01-01T00:00:01.000Z',
+      durationMs: 1,
+      steps: [],
+    })
+    const entry = await context.update.rollback(context.rawAccount, context.resource.id, { agentId: 'agent-a' })
+    assert.equal(entry.status, 'success')
+    const cleanup = entry.steps.find((step) => step.id === 'prune-snapshots')
+    assert.ok(cleanup)
+    assert.equal(cleanup.status, 'success')
+    const command = ssh.calls
+      .map((call) => call.command)
+      .find((text) => text.includes('rm -rf "$__d"'))
+    assert.ok(command, 'the snapshot cleanup must remove snapshots')
+    assert.ok(command.includes('web-api.ssh-helper-before-rollback-'), command)
+    assert.ok(command.includes('cd \'/opt\''), command)
   } finally {
     context.cleanup()
   }

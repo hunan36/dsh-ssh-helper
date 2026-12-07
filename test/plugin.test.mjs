@@ -101,7 +101,7 @@ test('index exports the contract inject list and mounts all registrations', asyn
     assert.equal(typeof state.listeners[0].handler, 'function')
     assert.equal(state.routes.length, 1)
     assert.equal(state.routes[0].path, '/ssh-helper/api')
-    assert.equal(state.tools.length, 7)
+    assert.equal(state.tools.length, 8)
     assert.equal(state.sections.length, 1)
     assert.equal(state.sections[0].name, 'ssh-helper:resources')
     assert.equal(state.sections[0].order, 45)
@@ -111,6 +111,8 @@ test('index exports the contract inject list and mounts all registrations', asyn
     assert.match(prompt, /- Prod — root@10\.0\.0\.1:22 \(password auth\)/)
     assert.match(prompt, /ssh_helper_update_apply/)
     assert.match(prompt, /always ask the user for approval/)
+    assert.match(prompt, /\/tmp\/ssh-helper-backups/)
+    assert.match(prompt, /ssh_helper_backups/)
     assert.equal(prompt.includes('never-print-this-password'), false)
     assert.equal(JSON.stringify(state.tools).includes('never-print-this-password'), false)
 
@@ -130,7 +132,7 @@ test('index survives a missing optional webServer and a failing tools service', 
     process.env.DSH_SSH_HELPER_DIR = dir
     const missingWeb = fakeContext({ withoutWebServer: true })
     assert.doesNotThrow(() => apply(missingWeb.ctx, {}))
-    assert.equal(missingWeb.state.tools.length, 7)
+    assert.equal(missingWeb.state.tools.length, 8)
     assert.equal(missingWeb.state.warnings.some((warning) => warning.includes('HTTP API')), true)
 
     const failingTools = fakeContext({ failTools: true })

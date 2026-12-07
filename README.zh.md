@@ -202,7 +202,7 @@ API 本身是 `POST /ssh-helper/api/<method>`，JSON 信封为 `{ ok: true, data
 
 ## 工具一览
 
-共七个工具，统一 `ssh_helper_` 前缀。账户与资源都可用 id 或名称定位（先精确匹配名称、忽略大小写，再尝试唯一名称前缀）。
+共八个工具，统一 `ssh_helper_` 前缀。账户与资源都可用 id 或名称定位（先精确匹配名称、忽略大小写，再尝试唯一名称前缀）。
 
 | 工具 | `action` / 关键参数 | 远端写入 | 审批 |
 | --- | --- | --- | --- |
@@ -213,6 +213,7 @@ API 本身是 `POST /ssh-helper/api/<method>`，JSON 信封为 `{ ok: true, data
 | `ssh_helper_update_apply` | `plan_id` | 是 | **每次必问** |
 | `ssh_helper_update_rollback` | `resource`；`history_id`（可选） | 是 | **每次必问** |
 | `ssh_helper_upload` | `server`；`local_path`；`remote_path`；`resource`（可选）；`timeout_seconds`（5–3600，默认 300） | 是 | **每次必问** |
+| `ssh_helper_backups` | `action: list \| prune \| purge`；`resource`；`scope: current \| legacy \| both`；`keep`（1–50）；`timeout_seconds`（30–3600，默认 600） | `list` 否；`prune`/`purge` 是 | `prune`/`purge` **每次必问** |
 
 插件刻意**不提供**通用远程执行工具。临时命令请继续用你已有的其他 SSH 插件；系统提示要求智能体：受管部署目录的变更必须走 `ssh_helper_update_*`，绝不通过通用 exec。
 
@@ -224,9 +225,11 @@ API 本身是 `POST /ssh-helper/api/<method>`，JSON 信封为 `{ ok: true, data
 - **文件权限。** 数据文件先写到同名 `.tmp` 再重命名到位，临时文件与最终文件都会尝试设置 `0600`（尽力而为——若文件系统拒绝 `chmod`，插件无法纠正）。解析失败的文件会被隔离为 `<name>.corrupt-<时间戳>`，插件从空存储启动而不是崩溃。
 - **路径校验。** 每个远端目录都会被检查：必须是绝对路径、≤1024 字符、不含控制字符、不含 `..` 片段，且不能恰好是这些系统目录之一（`/`、`/bin`、`/boot`、`/dev`、`/etc`、`/lib`、`/lib64`、`/proc`、`/run`、`/sbin`、`/sys`、`/usr`、`/var`、`/var/lib`、`/var/log`、`/var/run`、`/home`），也不能位于 `/bin`、`/boot`、`/dev`、`/etc`、`/lib`、`/lib64`、`/proc`、`/run`、`/sbin`、`/sys`、`/usr` 之下的任何位置。备份目录适用同一套规则，且备份目录位于应用目录内部会被直接拒绝。
 - **所有变量都加引号。** 任何进入远端 shell 的用户可控值都经过 POSIX 单引号转义（`'…'`，内部单引号转义为 `'\''`）。
-- **先备份再变更。** 默认备份是应用目录的 `tar.gz`，写入 `<appDir 的父目录>/.ssh-helper-backups/<资源名>/<资源名>-<UTC 时间戳>.tar.gz`。若目标文件系统可用空间低于 `1.2 × 目录大小 + 10 MiB`，计划会带上阻塞项，无法执行。
+- **先备份再变更。** 默认备份是应用目录的 `tar.gz`，写入 `/tmp/ssh-helper-backups/<资源名>/<资源名>-<UTC 时间戳>.tar.gz`。备份只是"这次上线出问题能立刻回退"的短期窗口，不是留存档案，所以放在 `/tmp`：重启即清空，也不会在部署目录旁边越堆越多。若备份所在文件系统可用空间低于 `1.2 × 目录大小 + 10 MiB`，计划会带上阻塞项；低于约三倍时给出告警。需要长期留存可配置宿主 `backupRoot` 或单资源 `backupDir`。
+- **归档是原子落地的。** 压缩包先写成 `<时间戳>.tar.gz.partial`，非空后才重命名，因此被打断的备份永远不会被当作回滚来源；旧归档在新归档落地后立即裁剪，所以**更新失败也会**让备份目录保持有界。
+- **旧归档仍可回滚。** 本版本之前写入 `<appDir 的父目录>/.ssh-helper-backups/<资源名>/`，回滚同时接受两种位置的历史记录，`ssh_helper_backups` 可以列出并清理旧目录。删除归档也就删掉了回退到它们的能力。
 - **不自动回滚。** 更新命令、重启或校验失败时，流程停止、保留备份并记录失败。不会在背后替你回滚，由你决定。
-- **回滚本身可逆。** 解压归档前，当前目录会先被移动到 `<appDir>.ssh-helper-before-rollback-<UTC 时间戳>`，因此回滚前的状态得以保留。
+- **回滚本身可逆。** 解压归档前，当前目录会先被移动到 `<appDir>.ssh-helper-before-rollback-<UTC 时间戳>`，因此回滚前的状态得以保留。整个回滚完全成功后会清掉更早的同名快照，因此反复回滚只留最新一份。
 - **主机密钥一律接受（v1）。** 客户端设置了 `hostVerifier: () => true`。目前既没有 `known_hosts` 固定，也没有 TOFU 提示；请据此评估到服务器的网络路径，优先使用 VPN 或堡垒机。
 - **Shell 非交互。** 更新、重启、校验命令以 `cd <appDir> && bash -lc <命令>` 的形式在非 PTY 会话中、以 SSH 用户的权限执行。交互式 `sudo` 密码提示无人应答，请使用 `NOPASSWD` 的 sudoers 条目或 `sudo -n`。
 - **命令是刻意可见的。** 更新、重启、校验命令会原样出现在审批提示和 `history.json` 中。不要把令牌、密码或密钥直接写进命令；改用文件或环境变量引用。捕获的**输出**是另一回事：stdout / stderr 尾巴在落盘前会做脱敏，遮蔽 `password` / `passwd` / `passphrase` / `token` / `secret` / `api_key` 赋值以及 PEM 私钥块。这层脱敏是纵深防御，不是"可以随便回显密钥"的许可——单独一行、没有 `name=value` 形状的密钥不会被它命中。

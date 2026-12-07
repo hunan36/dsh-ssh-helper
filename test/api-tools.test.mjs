@@ -412,13 +412,14 @@ const PLAN = {
   serverName: 'Deploy Server',
   appDir: '/opt/web-api',
   updateCommand: 'git pull --ff-only',
-  backup: { enabled: true, dir: '/opt/.ssh-helper-backups/web-api', file: '/opt/.ssh-helper-backups/web-api/web-api-20260101T000000Z.tar.gz' },
+  backup: { enabled: true, dir: '/tmp/ssh-helper-backups/web-api', file: '/tmp/ssh-helper-backups/web-api/web-api-20260101T000000Z.tar.gz' },
   preflight: {
     exists: true,
     writable: true,
     physicalPath: '/opt/web-api',
     sizeKB: 10,
     freeKB: 100000,
+    backupFreeKB: 90000,
     markers: ['.git'],
     git: null,
     serviceUnits: [],
@@ -429,6 +430,38 @@ const PLAN = {
   createdAt: '2026-01-01T00:00:00.000Z',
   expiresAt: '2026-01-01T00:15:00.000Z',
   summary: { en: 'Update web-api', zh: '更新 web-api' },
+}
+
+/** Backup cleanup target fixture (value returned by `backups.resolve`). */
+const BACKUPS_TARGET = {
+  action: 'purge',
+  scope: 'current',
+  resourceId: 'resource-1',
+  resourceName: 'web-api',
+  serverId: 'server-1',
+  serverName: 'Deploy Server',
+  appDir: '/opt/web-api',
+  dir: '/tmp/ssh-helper-backups/web-api',
+  legacyDir: '/opt/.ssh-helper-backups/web-api',
+  segment: 'web-api',
+  keep: 3,
+  timeoutSeconds: 60,
+}
+
+/** Backup listing fixture (value returned by `backups.list`). */
+const BACKUPS_LISTING = {
+  action: 'list',
+  resourceId: 'resource-1',
+  resourceName: 'web-api',
+  appDir: '/opt/web-api',
+  dir: '/tmp/ssh-helper-backups/web-api',
+  archives: ['web-api-20260101T000000Z.tar.gz'],
+  totalKB: 2048,
+  legacyDir: '/opt/.ssh-helper-backups/web-api',
+  legacyExists: true,
+  legacyArchives: ['web-api-20251212T000000Z.tar.gz'],
+  legacyTotalKB: 1024,
+  keep: 3,
 }
 
 /** History fixture. */
@@ -484,7 +517,7 @@ const UPLOAD_HISTORY_ENTRY = {
   backupPath: '',
 }
 
-test('registerTools registers exactly the seven contract tools without bypass parameters', () => {
+test('registerTools registers the eight contract tools without bypass parameters', () => {
   const registered = []
   const ctx = {
     tools: {
@@ -503,12 +536,20 @@ test('registerTools registers exactly the seven contract tools without bypass pa
     discover: { scan: async () => ({}), inspect: async () => ({}) },
     update: { plan: async () => PLAN, peekPlan: () => PLAN, apply: async () => HISTORY_ENTRY, rollback: async () => HISTORY_ENTRY },
     upload: { resolve: () => UPLOAD_TARGET, execute: async () => UPLOAD_HISTORY_ENTRY },
+    backups: {
+      resolve: () => BACKUPS_TARGET,
+      execute: async () => BACKUPS_LISTING,
+      list: async () => BACKUPS_LISTING,
+      peek: () => undefined,
+      clear: () => {},
+    },
   })
-  assert.equal(disposers.length, 7)
+  assert.equal(disposers.length, 8)
   assert.deepEqual(
     registered.map((definition) => definition.name).sort(),
     [
       'ssh_helper_accounts',
+      'ssh_helper_backups',
       'ssh_helper_discover',
       'ssh_helper_resources',
       'ssh_helper_update_apply',
@@ -530,6 +571,11 @@ test('registerTools registers exactly the seven contract tools without bypass pa
   const rollback = registered.find((definition) => definition.name === 'ssh_helper_update_rollback')
   assert.equal(apply.isConcurrencySafe(), false)
   assert.equal(rollback.isConcurrencySafe(), false)
+  const backups = registered.find((definition) => definition.name === 'ssh_helper_backups')
+  assert.equal(backups.isConcurrencySafe({ action: 'list' }), true)
+  assert.equal(backups.isConcurrencySafe({ action: 'purge' }), false)
+  const backupParams = JSON.stringify(backups.parameters)
+  for (const forbidden of ['confirm', 'force', 'skip_approval']) assert.equal(backupParams.includes(forbidden), false)
 })
 
 test('tools execute and their outputs validate and never leak secrets', async () => {
@@ -570,6 +616,13 @@ test('tools execute and their outputs validate and never leak secrets', async ()
       rollback: async () => HISTORY_ENTRY,
     },
     upload: { resolve: () => UPLOAD_TARGET, execute: async () => UPLOAD_HISTORY_ENTRY },
+    backups: {
+      resolve: () => BACKUPS_TARGET,
+      execute: async (record, target) => (target.action === 'list' ? BACKUPS_LISTING : { ...BACKUPS_TARGET, action: target.action, dirs: [BACKUPS_TARGET.dir], exitCode: 0, success: true, stdoutTail: '', stderrTail: '', message: '已删除备份归档。' }),
+      list: async () => BACKUPS_LISTING,
+      peek: () => undefined,
+      clear: () => {},
+    },
   }
   registerTools(ctx, services)
   const byName = new Map(registered.map((definition) => [definition.name, definition]))
@@ -587,6 +640,8 @@ test('tools execute and their outputs validate and never leak secrets', async ()
     ['ssh_helper_update_plan', { resource: 'web-api' }],
     ['ssh_helper_update_apply', { plan_id: 'plan-1' }],
     ['ssh_helper_update_rollback', { resource: 'web-api' }],
+    ['ssh_helper_backups', { action: 'list', resource: 'web-api' }],
+    ['ssh_helper_backups', { action: 'purge', resource: 'web-api', scope: 'both' }],
   ]
   for (const [name, args] of cases) {
     const definition = byName.get(name)
