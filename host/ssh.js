@@ -24,8 +24,8 @@ const DEFAULT_TIMEOUT_MS = 60_000
 const DEFAULT_PROBE_TIMEOUT_MS = 20_000
 /** Minimum accepted timeout (1 s). */
 const MIN_TIMEOUT_MS = 1_000
-/** Maximum accepted timeout (10 min). */
-const MAX_TIMEOUT_MS = 600_000
+/** Maximum accepted timeout (1 h; matches the resource timeout ceiling). */
+const MAX_TIMEOUT_MS = 3_600_000
 /** Default connect timeout (15 s). */
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 /** Keepalive interval (10 s). */

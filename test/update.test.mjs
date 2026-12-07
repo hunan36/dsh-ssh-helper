@@ -242,15 +242,23 @@ test('apply backs up, updates, restarts, verifies, prunes and records history', 
   try {
     const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
     const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    // The deploy steps are done, the verify command is still polling.
     assert.equal(entry.action, 'apply')
-    assert.equal(entry.status, 'success')
-    assert.equal(entry.resourceId, context.resource.id)
-    assert.equal(entry.resourceName, 'web-api')
-    assert.equal(entry.serverName, 'Deploy Server')
-    assert.equal(entry.backupPath, plan.backup.file)
-    assert.deepEqual(entry.steps.map((step) => step.id), ['preflight', 'backup', 'prune', 'update', 'restart', 'verify'])
-    assert.equal(entry.steps.every((step) => step.status === 'success'), true)
-    assert.equal(JSON.stringify(entry).includes('top-secret-password'), false)
+    assert.equal(entry.status, 'partial')
+    assert.equal(entry.steps.find((step) => step.id === 'verify').status, 'running')
+    assert.equal(entry.steps.filter((step) => step.id !== 'verify').every((step) => step.status === 'success'), true)
+    await context.update.whenIdle()
+    const done = context.history.list()[0]
+    assert.equal(done.id, entry.id)
+    assert.equal(done.status, 'success')
+    assert.equal(done.message, '更新完成。')
+    assert.equal(done.resourceId, context.resource.id)
+    assert.equal(done.resourceName, 'web-api')
+    assert.equal(done.serverName, 'Deploy Server')
+    assert.equal(done.backupPath, plan.backup.file)
+    assert.deepEqual(done.steps.map((step) => step.id), ['preflight', 'backup', 'prune', 'update', 'restart', 'verify'])
+    assert.equal(done.steps.every((step) => step.status === 'success'), true)
+    assert.equal(JSON.stringify(done).includes('top-secret-password'), false)
 
     const stored = context.history.list()
     assert.equal(stored.length, 1)
@@ -305,7 +313,112 @@ test('apply reports partial when restart or verify fails after the update', asyn
     const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
     assert.equal(entry.status, 'partial')
     assert.equal(entry.steps.find((step) => step.id === 'update').status, 'success')
-    assert.equal(entry.steps.find((step) => step.id === 'verify').status, 'failed')
+    assert.equal(entry.steps.find((step) => step.id === 'verify').status, 'running')
+    await context.update.whenIdle()
+    const done = context.history.list()[0]
+    assert.equal(done.status, 'partial')
+    assert.equal(done.message, '更新已执行，但校验命令失败。')
+    assert.equal(done.steps.find((step) => step.id === 'verify').status, 'failed')
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('apply returns before a slow verify finishes and keeps the server busy meanwhile', async () => {
+  let verifyFinished = false
+  const ssh = fakeSsh({
+    handler: async (command) => {
+      if (!command.includes("bash -lc 'echo verify'")) return undefined
+      await new Promise((resolve) => setTimeout(resolve, 120))
+      verifyFinished = true
+      return { exitCode: 0, signal: null, stdout: 'UP', stderr: '', durationMs: 120, truncated: false }
+    },
+  })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const started = Date.now()
+    const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    const elapsed = Date.now() - started
+    assert.equal(entry.status, 'partial')
+    assert.equal(verifyFinished, false, 'apply must not wait for the verify command')
+    assert.ok(elapsed < 120, `apply took ${elapsed} ms`)
+
+    // The deployment is still being verified, so a second apply must be refused.
+    const second = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    await assert.rejects(context.update.apply(context.rawAccount, second.id, 'agent-a'), (error) => error.code === 'busy')
+
+    await context.update.whenIdle()
+    assert.equal(verifyFinished, true)
+    const done = context.history.list()[0]
+    assert.equal(done.id, entry.id)
+    assert.equal(done.status, 'success')
+    assert.equal(done.steps.find((step) => step.id === 'verify').stdoutTail, 'UP')
+  } finally {
+    await context.update.whenIdle()
+    context.cleanup()
+  }
+})
+
+test('a verify timeout is recorded as unconfirmed, not as a failure', async () => {
+  const ssh = fakeSsh({
+    handler: (command) => {
+      if (!command.includes("bash -lc 'echo verify'")) return undefined
+      throw Object.assign(new Error('SSH 操作超时（600 秒）'), { code: 'timeout' })
+    },
+  })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    await context.update.whenIdle()
+    const done = context.history.list()[0]
+    assert.equal(done.status, 'partial')
+    assert.equal(done.message, '更新与重启已完成，但校验超时，结果未确认。')
+    assert.equal(done.steps.find((step) => step.id === 'verify').status, 'timeout')
+  } finally {
+    await context.update.whenIdle()
+    context.cleanup()
+  }
+})
+
+test('a restart that closes without an exit status is not treated as a failure', async () => {
+  const ssh = fakeSsh({
+    handler: (command) =>
+      command.includes("bash -lc 'echo restart'")
+        ? { exitCode: null, signal: null, stdout: 'restart: begin\n', stderr: '', durationMs: 1, truncated: false }
+        : undefined,
+  })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    assert.equal(entry.steps.find((step) => step.id === 'restart').status, 'unknown')
+    assert.equal(entry.steps.some((step) => step.id === 'verify'), true, 'the verify command must still run')
+    await context.update.whenIdle()
+    const done = context.history.list()[0]
+    assert.equal(done.status, 'success')
+    assert.equal(done.steps.find((step) => step.id === 'restart').status, 'unknown')
+  } finally {
+    await context.update.whenIdle()
+    context.cleanup()
+  }
+})
+
+test('a backup without an exit status is still treated as a failure', async () => {
+  const ssh = fakeSsh({
+    handler: (command) =>
+      command.includes('tar -C') && command.includes('-czf')
+        ? { exitCode: null, signal: null, stdout: '', stderr: '', durationMs: 1, truncated: false }
+        : undefined,
+  })
+  const context = await setup(ssh)
+  try {
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
+    assert.equal(entry.status, 'failed')
+    assert.equal(entry.steps.find((step) => step.id === 'backup').status, 'unknown')
+    assert.equal(ssh.calls.some((call) => call.command.includes("bash -lc 'echo update'")), false)
   } finally {
     context.cleanup()
   }
@@ -353,7 +466,9 @@ test('apply enforces one in-flight update per server', async () => {
     await new Promise((resolve) => setTimeout(resolve, 20))
     await assert.rejects(context.update.apply(context.rawAccount, plan.id, 'agent-a'), (error) => error.code === 'busy')
     const entry = await first
-    assert.equal(entry.status, 'success')
+    assert.equal(entry.status, 'partial')
+    await context.update.whenIdle()
+    assert.equal(context.history.list()[0].status, 'success')
   } finally {
     context.cleanup()
   }
@@ -639,7 +754,9 @@ test('apply writes the archive via a .partial name and prunes before updating', 
   try {
     const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
     const entry = await context.update.apply(context.rawAccount, plan.id, 'agent-a')
-    assert.equal(entry.status, 'success')
+    assert.equal(entry.status, 'partial')
+    await context.update.whenIdle()
+    assert.equal(context.history.list()[0].status, 'success')
     const commands = ssh.calls.map((call) => call.command)
     const backupCommand = commands.find((command) => command.includes('tar -C') && command.includes('-czf'))
     assert.ok(backupCommand, 'a backup must be taken')

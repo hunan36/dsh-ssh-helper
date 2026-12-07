@@ -330,6 +330,8 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
   const rollbacks = new Map()
   /** @type {Set<string>} servers with an apply/rollback in flight. */
   const busyServers = new Set()
+  /** @type {Map<string, Promise<unknown>>} servers with a background verify running. */
+  const pendingVerifications = new Map()
 
   /**
    * Normalize the agent id used to bind plans.
@@ -616,12 +618,17 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
       const result = await ssh.exec(account, definition.command, { timeoutMs })
       const stdoutTail = tail(result.stdout)
       const stderrTail = tail(result.stderr)
+      // A channel that closes without an exit status (`exitCode === null`) says
+      // nothing about the command's outcome: daemons that keep stdout open are a
+      // common cause. Report it as `unknown` instead of inventing a failure.
+      const exitCode = Number.isInteger(result.exitCode) ? result.exitCode : null
+      const status = exitCode === null ? 'unknown' : exitCode === 0 ? 'success' : 'failed'
       return {
         id: definition.id,
         title: definition.title,
         command: cut(definition.command),
-        status: result.exitCode === 0 ? 'success' : 'failed',
-        exitCode: Number.isInteger(result.exitCode) ? result.exitCode : null,
+        status,
+        exitCode,
         durationMs: typeof result.durationMs === 'number' && Number.isFinite(result.durationMs) ? Math.max(0, result.durationMs) : Math.max(0, now() - startedAt),
         stdoutTail,
         stderrTail,
@@ -631,11 +638,14 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
           (typeof result.stderr === 'string' && result.stderr.length > TAIL_MAX_LENGTH),
       }
     } catch (error) {
+      // A local timeout does not prove the remote command failed — it may still
+      // be running. Keep it distinguishable from a real non-zero exit.
+      const code = error !== null && typeof error === 'object' && typeof error.code === 'string' ? error.code : ''
       return {
         id: definition.id,
         title: definition.title,
         command: cut(definition.command),
-        status: 'failed',
+        status: code === 'timeout' ? 'timeout' : 'failed',
         exitCode: null,
         durationMs: Math.max(0, now() - startedAt),
         stdoutTail: '',
@@ -643,6 +653,49 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
         truncated: false,
       }
     }
+  }
+
+  /**
+   * Complete a deployment verification after `apply` already returned.
+   *
+   * The history entry is rewritten in place once the verify command settles, so
+   * the record still ends in the real outcome (exit code, output tail, status).
+   *
+   * @param {object} account - full account record.
+   * @param {object} plan - cached plan being applied.
+   * @param {object} entry - stored history entry with a `running` verify step.
+   * @param {number} timeoutMs - verify command timeout.
+   * @returns {Promise<void>} settles when the entry is rewritten.
+   */
+  function startBackgroundVerify(account, plan, entry, timeoutMs) {
+    const command = `cd ${shQuote(plan.appDir)} && bash -lc ${shQuote(plan.verifyCommand)}`
+    const task = (async () => {
+      const step = await runCommandStep(account, { id: 'verify', title: 'Verify the deployment', command }, timeoutMs)
+      const status = step.status === 'success' ? 'success' : 'partial'
+      const message =
+        step.status === 'success'
+          ? '更新完成。'
+          : step.status === 'timeout'
+            ? '更新与重启已完成，但校验超时，结果未确认。'
+            : step.status === 'unknown'
+              ? '更新与重启已完成，但校验命令未返回退出码，结果未确认。'
+              : '更新已执行，但校验命令失败。'
+      const finishedAt = now()
+      const startedAt = Date.parse(entry.startedAt)
+      await history.update(entry.id, {
+        status,
+        message,
+        steps: entry.steps.map((candidate) => (candidate.id === 'verify' ? step : candidate)),
+        finishedAt: iso(finishedAt),
+        durationMs: Number.isFinite(startedAt) ? Math.max(0, finishedAt - startedAt) : entry.durationMs,
+      })
+      await resources.markUpdated(plan.resourceId, { at: iso(finishedAt), status, backupPath: entry.backupPath })
+    })().catch(() => undefined)
+    pendingVerifications.set(plan.serverId, task)
+    task.finally(() => {
+      if (pendingVerifications.get(plan.serverId) === task) pendingVerifications.delete(plan.serverId)
+    })
+    return task
   }
 
   /**
@@ -814,21 +867,31 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
           timeoutMs,
         )
         steps.push(restartStep)
-        if (restartStep.status !== 'success') return await finish('partial', '更新已执行，但重启命令失败。')
+        // `unknown` (channel closed without an exit status) and `timeout` (the
+        // local wait expired) are ambiguous, not failures — the verify command
+        // decides whether the service actually came back.
+        if (restartStep.status === 'failed') return await finish('partial', '更新已执行，但重启命令失败。')
       }
 
       if (typeof plan.verifyCommand === 'string' && plan.verifyCommand !== '') {
-        const verifyStep = await runCommandStep(
-          account,
-          {
-            id: 'verify',
-            title: 'Verify the deployment',
-            command: `cd ${shQuote(plan.appDir)} && bash -lc ${shQuote(plan.verifyCommand)}`,
-          },
-          timeoutMs,
-        )
-        steps.push(verifyStep)
-        if (verifyStep.status !== 'success') return await finish('partial', '更新已执行，但校验命令失败。')
+        // Verification is the slow part — a service boot can take minutes — so it
+        // runs after `apply` returns. The caller gets the deploy outcome now and
+        // the history entry is completed in the background.
+        const verifyCommand = `cd ${shQuote(plan.appDir)} && bash -lc ${shQuote(plan.verifyCommand)}`
+        steps.push({
+          id: 'verify',
+          title: 'Verify the deployment',
+          command: cut(verifyCommand),
+          status: 'running',
+          exitCode: null,
+          durationMs: 0,
+          stdoutTail: '',
+          stderrTail: '',
+          truncated: false,
+        })
+        const entry = await finish('partial', '更新与重启已完成，校验在后台继续。')
+        startBackgroundVerify(account, plan, entry, timeoutMs)
+        return entry
       }
 
       return await finish('success', '更新完成。')
@@ -960,7 +1023,7 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
           timeoutMs,
         )
         steps.push(restartStep)
-        if (restartStep.status !== 'success') return await finish('partial', '目录已回滚，但重启命令失败。')
+        if (restartStep.status === 'failed') return await finish('partial', '目录已回滚，但重启命令失败。')
       }
 
       if (typeof resource.verifyCommand === 'string' && resource.verifyCommand !== '') {
@@ -974,7 +1037,15 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
           timeoutMs,
         )
         steps.push(verifyStep)
-        if (verifyStep.status !== 'success') return await finish('partial', '目录已回滚，但校验命令失败。')
+        if (verifyStep.status !== 'success') {
+          const note =
+            verifyStep.status === 'timeout'
+              ? '目录已回滚，但校验超时，结果未确认。'
+              : verifyStep.status === 'unknown'
+                ? '目录已回滚，但校验命令未返回退出码，结果未确认。'
+                : '目录已回滚，但校验命令失败。'
+          return await finish('partial', note)
+        }
       }
 
       // The moved-aside copy is the deeper safety net for this one operation, not
@@ -1049,8 +1120,12 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
     try {
       return await executeApply(account, cached, resource)
     } finally {
-      busyServers.delete(cached.serverId)
       plans.delete(planId)
+      // The server stays busy while the background verification is still polling:
+      // a second apply must not start against a deployment that is mid-check.
+      const pending = pendingVerifications.get(cached.serverId)
+      if (pending === undefined) busyServers.delete(cached.serverId)
+      else pending.then(() => busyServers.delete(cached.serverId), () => busyServers.delete(cached.serverId))
     }
   }
 
@@ -1108,5 +1183,15 @@ export function createUpdateService({ ssh, resources, history, now = () => Date.
     }
   }
 
-  return { plan, peekPlan, apply, rollback, resolveRollbackTarget, pinRollback, peekRollback }
+  /**
+   * Wait until no background verification is still running.
+   * @returns {Promise<void>} resolves when every pending verify has settled.
+   */
+  async function whenIdle() {
+    for (let round = 0; round < 100 && pendingVerifications.size > 0; round += 1) {
+      await Promise.all([...pendingVerifications.values()])
+    }
+  }
+
+  return { plan, peekPlan, apply, rollback, resolveRollbackTarget, pinRollback, peekRollback, whenIdle }
 }

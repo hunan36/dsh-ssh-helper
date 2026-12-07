@@ -189,12 +189,19 @@ test('E2E plan, approval gate, apply and rollback', async () => {
     assert.equal(JSON.stringify(decision).includes('test-pass'), false)
 
     const applied = await harness.update.apply(harness.record, plan.id, 'agent-e2e')
-    assert.equal(applied.status, 'success', JSON.stringify({ message: applied.message, steps: applied.steps.map((step) => ({ id: step.id, status: step.status, stderr: step.stderrTail })) }))
-    assert.equal(applied.action, 'apply')
-    assert.equal(applied.resourceId, harness.resource.id)
-    assert.equal(applied.backupPath, plan.backup.file)
-    assert.equal(applied.steps.find((step) => step.id === 'backup').status, 'success')
-    assert.equal(applied.steps.find((step) => step.id === 'update').status, 'success')
+    // `apply` returns as soon as the deploy landed; the verify command finishes
+    // in the background and rewrites its own history entry.
+    assert.equal(applied.status, 'partial')
+    assert.equal(applied.steps.find((step) => step.id === 'verify').status, 'running')
+    await harness.update.whenIdle()
+    const finished = harness.history.list()[0]
+    assert.equal(finished.status, 'success', JSON.stringify({ message: finished.message, steps: finished.steps.map((step) => ({ id: step.id, status: step.status, stderr: step.stderrTail })) }))
+    assert.equal(finished.steps.find((step) => step.id === 'verify').status, 'success')
+    assert.equal(finished.action, 'apply')
+    assert.equal(finished.resourceId, harness.resource.id)
+    assert.equal(finished.backupPath, plan.backup.file)
+    assert.equal(finished.steps.find((step) => step.id === 'backup').status, 'success')
+    assert.equal(finished.steps.find((step) => step.id === 'update').status, 'success')
     assert.equal(readFileSync(path.join(harness.appDir, 'VERSION'), 'utf8').trim(), 'v2')
     assert.match(readFileSync(path.join(harness.appDir, 'restart.log'), 'utf8'), /restart/)
     assert.ok(statSync(plan.backup.file).size > 0)
@@ -332,7 +339,9 @@ test('E2E every backup lands under the configured root and repeated rollbacks ke
     assert.deepEqual(first.blockers, [])
     assert.equal(first.backup.dir, path.join(harness.backupRoot, 'web-api'))
     const applied = await harness.update.apply(harness.record, first.id, 'agent-e2e')
-    assert.equal(applied.status, 'success')
+    assert.equal(applied.status, 'partial')
+    await harness.update.whenIdle()
+    assert.equal(harness.history.list()[0].status, 'success')
     assert.ok(statSync(first.backup.file).size > 0)
     assert.equal(existsSync(path.join(harness.workspace, '.ssh-helper-backups')), false, 'nothing may land next to the app')
 
@@ -343,6 +352,7 @@ test('E2E every backup lands under the configured root and repeated rollbacks ke
 
     const second = await harness.update.plan(harness.record, harness.resources.get(harness.resource.id), { agentId: 'agent-e2e' })
     await harness.update.apply(harness.record, second.id, 'agent-e2e')
+    await harness.update.whenIdle()
     await harness.update.rollback(harness.record, harness.resource.name, {})
     const snapshotsAfterSecond = readdirSync(harness.workspace).filter((name) => name.startsWith('web-api.ssh-helper-before-rollback-'))
     // Timestamps have second granularity, so the two snapshots may share a name;
@@ -359,6 +369,7 @@ test('E2E backup listing reports the current root and the legacy directory', asy
   try {
     const plan = await harness.update.plan(harness.record, harness.resource, { agentId: 'agent-e2e' })
     await harness.update.apply(harness.record, plan.id, 'agent-e2e')
+    await harness.update.whenIdle()
 
     const target = harness.backups.resolve({ resource: harness.resources.get(harness.resource.id), action: 'list', scope: 'both' })
     const listed = await harness.backups.list(harness.record, target)

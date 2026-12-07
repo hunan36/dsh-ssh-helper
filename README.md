@@ -45,10 +45,10 @@ The approval is not a convention the model is politely asked to follow. It is a 
 | Read-only discovery | `ssh_helper_discover` scans common roots (`/opt`, `/srv`, `/var/www`, `/data`, `/app`, `/home`) for project markers, then inspects one directory: top-level entries, markers, git state, listening services. File contents are never read. |
 | Resource catalogue | Each deployment resource stores server, app directory, update/restart/verify commands, backup policy, timeout and the facts discovered about it. No credentials. |
 | Update planning | `ssh_helper_update_plan` runs a read-only preflight (directory exists, writable, free space for the backup, markers, git state) and returns a plan id, warnings and blockers. Nothing is modified. |
-| Gated apply | `ssh_helper_update_apply` backs up, runs update → restart → verify, prunes old backups and records history. Always asks first. |
+| Gated apply | `ssh_helper_update_apply` backs up, runs update → restart, prunes old backups and records history; the **verify command keeps running in the background**, so the call returns without waiting for the service health check. Always asks first. |
 | Gated rollback | `ssh_helper_update_rollback` moves the current directory aside, extracts the recorded backup, then optionally restarts and verifies. Always asks first. |
 | Gated upload | `ssh_helper_upload` pushes one local file over SFTP, then verifies byte size and SHA-256 **on the server**. Partial verification is reported as `partial`, not `success`. |
-| Update history | Every apply, rollback and upload records its steps, exit codes, durations and output tails (last 200 entries). |
+| Update history | Every apply, rollback and upload records its steps, exit codes, durations and output tails (last 200 entries). A background verification rewrites its own entry when it settles, so the final status is still success or unconfirmed. |
 | System prompt | A `## SSH Helper` section is rebuilt on every turn with the current accounts and resources, and states that the three write tools always require approval. |
 | Bilingual panel | Left-sidebar panel with English and Chinese strings; Accounts / Deployments / Activity views, search, status filters and copy-to-session prompt buttons. |
 
@@ -284,6 +284,8 @@ Legacy import reads, in order, `$DSH_HOME/ssh-manager/servers.json` and `$DSH_PR
 - **Discovery never reads file contents.** It records directory structure, marker file names, git metadata and service names — never `.env`, config bodies or logs.
 - **Backups are whole-directory archives.** A large `node_modules` or artifact directory inflates the archive and the free-space requirement.
 - **Plans expire after 15 minutes** and at most 50 are cached; a stale plan id must be regenerated.
+- **Verification no longer blocks the return.** `apply` returns once update + restart are done (status `partial`, verify step `running`) and the health check finishes in the background, rewriting the same entry. The server stays busy during that window, so a second apply gets `busy`; a host process that exits mid-verification leaves the entry at `partial`.
+- **Unconfirmed outcomes are labelled as such.** A channel that closes without an exit status is `unknown` and a local wait that expires is `timeout`; both are recorded as unconfirmed, not as failures. Backup and update commands do not get that leniency — only `success` lets the run continue.
 - **Output is truncated.** Commands producing more than 512 KiB of stdout lose the tail for that step; raise limits by making the command quieter.
 - **Pre-1.0.** Tool names, data file shapes and panel layout may still change between minor versions.
 

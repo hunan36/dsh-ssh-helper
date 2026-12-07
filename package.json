@@ -1,6 +1,6 @@
 {
   "name": "@hunan36/dsh-ssh-helper",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "SSH accounts, a deployment-directory catalogue, and approval-gated remote updates, rollbacks and uploads for DeepSeek Harness.",
   "keywords": [
     "dsh",
@@ -66,7 +66,8 @@
   "scripts": {
     "check": "node scripts/check-syntax.mjs",
     "test": "node scripts/check-syntax.mjs && node --test test/*.test.mjs",
-    "smoke": "node scripts/smoke-host.mjs"
+    "smoke": "node scripts/smoke-host.mjs",
+    "prepublishOnly": "npm test"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

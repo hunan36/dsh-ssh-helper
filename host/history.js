@@ -172,6 +172,7 @@ function copyEntry(entry) {
  * @returns {{
  *   load: () => void,
  *   append: (entry: object) => Promise<object>,
+ *   update: (id: string, patch?: object) => Promise<object | undefined>,
  *   list: (options?: { resourceId?: string, limit?: number }) => object[],
  *   get: (id: string) => object | undefined,
  * }} store API.
@@ -247,6 +248,35 @@ export function createHistoryStore({ dir } = {}) {
   }
 
   /**
+   * Rewrite one stored entry in place.
+   *
+   * Used by the background verification: `apply` returns before the verify
+   * command settles, then the entry is completed with the real outcome.
+   *
+   * @param {string} id - entry id.
+   * @param {object} patch - fields to merge into the stored entry.
+   * @returns {Promise<object | undefined>} updated entry, or undefined when absent.
+   */
+  function update(id, patch = {}) {
+    ensureLoaded()
+    return enqueue(async () => {
+      const index = entries.findIndex((entry) => entry.id === id)
+      if (index === -1) return undefined
+      const previous = entries
+      const record = readEntry({ ...entries[index], ...patch })
+      entries = entries.slice()
+      entries[index] = record
+      try {
+        await file.write(entries)
+      } catch (error) {
+        entries = previous
+        throw storageError(error)
+      }
+      return copyEntry(record)
+    })
+  }
+
+  /**
    * List entries newest first.
    * @param {{ resourceId?: string, limit?: number }} [options] - filter and page size.
    * @returns {object[]} entries.
@@ -272,5 +302,5 @@ export function createHistoryStore({ dir } = {}) {
     return entry === undefined ? undefined : copyEntry(entry)
   }
 
-  return { load, append, list, get }
+  return { load, append, update, list, get }
 }
