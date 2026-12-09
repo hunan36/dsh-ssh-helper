@@ -18,7 +18,9 @@ import { createUpdateGate } from './host/gate.js'
 import { createHistoryStore } from './host/history.js'
 import { registerPromptSection } from './host/prompt.js'
 import { createResourceStore } from './host/resources.js'
+import { createSettingsStore } from './host/settings.js'
 import { createSshClient } from './host/ssh.js'
+import { createTrustStore } from './host/trust.js'
 import { registerTools } from './host/tools.js'
 import { createUpdateService } from './host/update.js'
 import { createUploadService } from './host/upload.js'
@@ -89,13 +91,16 @@ export function apply(ctx, _config) {
   const accounts = createAccountStore({ dir })
   const resources = createResourceStore({ dir, accounts })
   const history = createHistoryStore({ dir })
+  const settings = createSettingsStore({ dir })
+  const trust = createTrustStore()
   const ssh = createSshClient()
   const discover = createDiscoverService({ ssh })
   const update = createUpdateService({ ssh, resources, history, backupRoot })
   const upload = createUploadService({ ssh, accounts, resources, history })
   const backups = createBackupsService({ ssh, backupRoot })
-  const gate = createUpdateGate({ update, upload, resources, backups })
+  const gate = createUpdateGate({ update, upload, resources, backups, settings, trust })
 
+  loadStore(ctx, 'settings', settings)
   loadStore(ctx, 'accounts', accounts)
   loadStore(ctx, 'resources', resources)
   loadStore(ctx, 'history', history)
@@ -118,12 +123,12 @@ export function apply(ctx, _config) {
       },
       disposers,
     )
-    safelyRegister(ctx, 'HTTP API', () => registerApiRoutes(ctx, { accounts, resources, history, ssh }), disposers)
+    safelyRegister(ctx, 'HTTP API', () => registerApiRoutes(ctx, { accounts, resources, history, ssh, settings, trust }), disposers)
     safelyRegister(
       ctx,
       'agent tools',
       () =>
-        registerTools(ctx, { accounts, resources, history, ssh, discover, update, upload, backups, allowWrites: gateReady }),
+        registerTools(ctx, { accounts, resources, history, ssh, discover, update, upload, backups, settings, trust, allowWrites: gateReady }),
       disposers,
     )
     safelyRegister(ctx, 'system prompt section', () => registerPromptSection(ctx, { accounts, resources }), disposers)

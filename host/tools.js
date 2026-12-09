@@ -13,13 +13,39 @@
  *   (guarded the same way).
  *
  * There is deliberately no generic remote-exec tool and no `confirm`, `force`
- * or `skip_approval` parameter anywhere.
+ * or `skip_approval` parameter anywhere. A write tool that reaches its own body
+ * has already been approved once, so it records that approval in `host/trust.js`
+ * to keep later calls in the same scope prompt-free for a while.
  *
  * @module host/tools
  */
 
+import { resourceFingerprint } from './trust.js'
+
 /** Maximum rendered text length. */
 const RENDER_LIMIT = 8000
+
+/**
+ * Remember one approved scope, so the gate can skip the next prompt in it.
+ *
+ * Best effort by design: a broken trust store must never block a write that the
+ * operator already approved.
+ *
+ * @param {{ trust?: object, settings?: object }} services - trust and settings.
+ * @param {object} scope - scope fields without `minutes`.
+ * @returns {void}
+ */
+function rememberApproval(services, scope) {
+  try {
+    const trust = services && services.trust
+    if (!trust || typeof trust.grant !== 'function') return
+    const settings = services && services.settings
+    const minutes = settings && typeof settings.get === 'function' ? settings.get().trustMinutes : undefined
+    trust.grant({ ...scope, minutes })
+  } catch {
+    /* trust is best effort */
+  }
+}
 
 /**
  * @param {unknown} error - thrown value.
@@ -982,7 +1008,7 @@ function planTool({ accounts, resources, update }) {
  * @param {{ accounts: object, update: object }} services - services.
  * @returns {object} tool definition.
  */
-function applyTool({ accounts, update }) {
+function applyTool({ accounts, update, trust, settings }) {
   return {
     name: 'ssh_helper_update_apply',
     description:
@@ -1010,6 +1036,14 @@ function applyTool({ accounts, update }) {
         }
         const account = accounts.getSecretRecord(plan.serverId)
         if (!account) return { message: '更新计划关联的账户不存在' }
+        rememberApproval({ trust, settings }, {
+          agentId,
+          kind: 'apply',
+          serverId: plan.serverId,
+          resourceId: plan.resourceId,
+          label: plan.resourceName,
+          fingerprint: resourceFingerprint(plan),
+        })
         return await update.apply(account, planId, agentId)
       } catch (error) {
         return { message: errorMessage(error) || '执行更新失败' }
@@ -1023,7 +1057,7 @@ function applyTool({ accounts, update }) {
  * @param {{ accounts: object, resources: object, update: object }} services - services.
  * @returns {object} tool definition.
  */
-function rollbackTool({ accounts, resources, update }) {
+function rollbackTool({ accounts, resources, update, trust, settings }) {
   return {
     name: 'ssh_helper_update_rollback',
     description:
@@ -1049,10 +1083,16 @@ function rollbackTool({ accounts, resources, update }) {
         const account = accounts.getSecretRecord(resource.serverId)
         if (!account) return { message: `资源 "${resource.name}" 关联的账户不存在` }
         const historyId = args && typeof args.history_id === 'string' && args.history_id.trim() !== '' ? args.history_id.trim() : undefined
-        return await update.rollback(account, resource.id, {
-          agentId: exec && exec.agent ? exec.agent.id : undefined,
-          historyId,
+        const agentId = exec && exec.agent ? exec.agent.id : undefined
+        rememberApproval({ trust, settings }, {
+          agentId,
+          kind: 'rollback',
+          serverId: resource.serverId,
+          resourceId: resource.id,
+          label: resource.name,
+          fingerprint: resourceFingerprint(resource),
         })
+        return await update.rollback(account, resource.id, { agentId, historyId })
       } catch (error) {
         return { message: errorMessage(error) || '回滚失败' }
       }
@@ -1065,7 +1105,7 @@ function rollbackTool({ accounts, resources, update }) {
  * @param {{ accounts: object, upload: object }} services - services.
  * @returns {object} tool definition.
  */
-function uploadTool({ accounts, upload }) {
+function uploadTool({ accounts, upload, trust, settings }) {
   return {
     name: 'ssh_helper_upload',
     description:
@@ -1102,7 +1142,15 @@ function uploadTool({ accounts, upload }) {
         } catch (error) {
           return { message: errorMessage(error) || '上传参数无效' }
         }
-        return await upload.execute(target, { agentId: exec && exec.agent ? exec.agent.id : undefined })
+        const agentId = exec && exec.agent ? exec.agent.id : undefined
+        rememberApproval({ trust, settings }, {
+          agentId,
+          kind: 'upload',
+          serverId: target.serverId,
+          resourceId: target.resourceId,
+          label: target.serverName,
+        })
+        return await upload.execute(target, { agentId })
       } catch (error) {
         return { message: errorMessage(error) || '上传失败' }
       }
@@ -1121,7 +1169,7 @@ function uploadTool({ accounts, upload }) {
  * @param {{ accounts: object, resources: object, backups: object }} services - services.
  * @returns {object} tool definition.
  */
-function backupsTool({ accounts, resources, backups }) {
+function backupsTool({ accounts, resources, backups, trust, settings }) {
   return {
     name: 'ssh_helper_backups',
     description:
@@ -1176,6 +1224,15 @@ function backupsTool({ accounts, resources, backups }) {
             backups.clear(agentId, resource.id)
           }
         }
+        if (target.action !== 'list') {
+          rememberApproval({ trust, settings }, {
+            agentId,
+            kind: `backups:${target.action}`,
+            serverId: target.serverId,
+            resourceId: target.resourceId,
+            label: target.resourceName,
+          })
+        }
         return await backups.execute(account, target)
       } catch (error) {
         return { message: errorMessage(error) || '备份操作失败' }
@@ -1197,14 +1254,14 @@ function backupsTool({ accounts, resources, backups }) {
  * keeps the read-only tools usable while never shipping an unguarded writer.
  *
  * @param {object} ctx - host plugin context (`tools` service).
- * @param {{ accounts: object, resources: object, history: object, ssh: object, discover: object, update: object, upload: object, backups?: object, allowWrites?: boolean }} services - services.
+ * @param {{ accounts: object, resources: object, history: object, ssh: object, discover: object, update: object, upload: object, backups?: object, settings?: object, trust?: object, allowWrites?: boolean }} services - services.
  * @returns {(() => void)[]} tool disposers.
  */
 export function registerTools(ctx, services = {}) {
   if (!ctx || !ctx.tools || typeof ctx.tools.register !== 'function') {
     throw new Error('dsh-ssh-helper: tools service is unavailable')
   }
-  const { accounts, resources, history, ssh, discover, update, upload, backups } = services
+  const { accounts, resources, history, ssh, discover, update, upload, backups, settings, trust } = services
   if (!accounts || !resources || !history || !ssh || !discover || !update || !upload) {
     throw new Error('dsh-ssh-helper: tool services are unavailable')
   }
@@ -1225,10 +1282,14 @@ export function registerTools(ctx, services = {}) {
     planTool({ accounts, resources, update }),
   ]
   if (allowWrites) {
-    definitions.push(applyTool({ accounts, update }), rollbackTool({ accounts, resources, update }), uploadTool({ accounts, upload }))
+    definitions.push(
+      applyTool({ accounts, update, trust, settings }),
+      rollbackTool({ accounts, resources, update, trust, settings }),
+      uploadTool({ accounts, upload, trust, settings }),
+    )
     // The cleanup tool deletes archives, so it is a writer: without a mounted
     // gate it would be an unguarded delete and must not be registered.
-    if (backups) definitions.push(backupsTool({ accounts, resources, backups }))
+    if (backups) definitions.push(backupsTool({ accounts, resources, backups, trust, settings }))
   }
   const disposers = []
   for (const definition of definitions) {

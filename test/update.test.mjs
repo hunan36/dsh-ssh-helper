@@ -13,6 +13,9 @@ import { createAccountStore } from '../host/accounts.js'
 import { createUpdateGate } from '../host/gate.js'
 import { createHistoryStore } from '../host/history.js'
 import { createResourceStore } from '../host/resources.js'
+import { createSettingsStore } from '../host/settings.js'
+import { registerTools } from '../host/tools.js'
+import { createTrustStore, resourceFingerprint } from '../host/trust.js'
 import { createUpdateService } from '../host/update.js'
 
 /**
@@ -420,6 +423,106 @@ test('a backup without an exit status is still treated as a failure', async () =
     assert.equal(entry.steps.find((step) => step.id === 'backup').status, 'unknown')
     assert.equal(ssh.calls.some((call) => call.command.includes("bash -lc 'echo update'")), false)
   } finally {
+    context.cleanup()
+  }
+})
+
+test('the gate honours automatic approval and remembered scopes', async () => {
+  const ssh = fakeSsh()
+  const context = await setup(ssh)
+  try {
+    let mode = 'once'
+    const trust = createTrustStore()
+    const gate = createUpdateGate({
+      update: context.update,
+      resources: context.resources,
+      settings: { get: () => ({ approval: mode, trustMinutes: 30 }) },
+      trust,
+    })
+    const next = () => 'NEXT'
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const request = () => gate({ name: 'ssh_helper_update_apply', arguments: { plan_id: plan.id }, agent: { id: 'agent-a' } }, next)
+
+    assert.equal((await request()).kind, 'ask')
+
+    // An approved call leaves a grant behind; the gate then stops asking.
+    trust.grant({
+      agentId: 'agent-a',
+      kind: 'apply',
+      serverId: plan.serverId,
+      resourceId: plan.resourceId,
+      fingerprint: resourceFingerprint(plan),
+      minutes: 30,
+    })
+    assert.equal(await request(), 'NEXT')
+
+    // Different commands (or a different agent) ask again.
+    const changed = { ...context.resource, updateCommand: 'echo another-update' }
+    const otherScope = {
+      agentId: 'agent-a',
+      kind: 'apply',
+      serverId: plan.serverId,
+      resourceId: plan.resourceId,
+      fingerprint: resourceFingerprint(changed),
+    }
+    assert.equal(trust.isTrusted(otherScope), false)
+
+    mode = 'always'
+    assert.equal(await request(), 'NEXT')
+    assert.equal(await gate({ name: 'ssh_helper_update_rollback', arguments: { resource: 'web-api' }, agent: { id: 'agent-a' } }, next), 'NEXT')
+    // Read-only tools and unrelated plugins are untouched by the switch.
+    assert.equal(await gate({ name: 'ssh_helper_accounts', arguments: {} }, next), 'NEXT')
+  } finally {
+    context.cleanup()
+  }
+})
+
+test('a write tool records the approved scope for the gate', async () => {
+  const ssh = fakeSsh()
+  const context = await setup(ssh)
+  try {
+    const settings = createSettingsStore({ dir: context.dir })
+    settings.load()
+    const trust = createTrustStore()
+    const registered = []
+    const ctx = {
+      tools: {
+        register(definition) {
+          registered.push(definition)
+          return () => {}
+        },
+      },
+      logger: { warn() {} },
+    }
+    registerTools(ctx, {
+      accounts: context.accounts,
+      resources: context.resources,
+      history: context.history,
+      ssh,
+      discover: {},
+      update: context.update,
+      upload: {},
+      settings,
+      trust,
+    })
+    const plan = await context.update.plan(context.rawAccount, context.resource, { agentId: 'agent-a' })
+    const applyTool = registered.find((definition) => definition.name === 'ssh_helper_update_apply')
+    const result = await applyTool.execute({ plan_id: plan.id }, { agent: { id: 'agent-a' } })
+    assert.equal(result.action, 'apply')
+    await context.update.whenIdle()
+
+    const scope = {
+      agentId: 'agent-a',
+      kind: 'apply',
+      serverId: plan.serverId,
+      resourceId: plan.resourceId,
+      fingerprint: resourceFingerprint(plan),
+    }
+    assert.equal(trust.isTrusted(scope), true)
+    assert.equal(trust.list()[0].label, 'web-api')
+    assert.equal(trust.isTrusted({ ...scope, agentId: 'agent-b' }), false)
+  } finally {
+    await context.update.whenIdle()
     context.cleanup()
   }
 })

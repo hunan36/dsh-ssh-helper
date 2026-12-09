@@ -13,7 +13,9 @@ import { createAccountStore } from '../host/accounts.js'
 import { registerApiRoutes } from '../host/api.js'
 import { createHistoryStore } from '../host/history.js'
 import { createResourceStore } from '../host/resources.js'
+import { createSettingsStore } from '../host/settings.js'
 import { registerTools } from '../host/tools.js'
+import { createTrustStore } from '../host/trust.js'
 
 /**
  * Minimal JSON-schema validator for the DSH-supported subset.
@@ -166,7 +168,10 @@ test('API serves account, resource and history methods through the envelope', as
         return { success: true, latencyMs: 7, output: 'Linux test' }
       },
     }
-    const { handler } = createApiContext({ accounts, resources, history, ssh })
+    const settings = createSettingsStore({ dir })
+    const trust = createTrustStore()
+    settings.load()
+    const { handler } = createApiContext({ accounts, resources, history, ssh, settings, trust })
 
     const empty = await callApi(handler, 'accounts/list')
     assert.equal(empty.status, 200)
@@ -286,7 +291,11 @@ test('API imports legacy accounts', async () => {
     const accounts = createAccountStore({ dir })
     const resources = createResourceStore({ dir, accounts })
     const history = createHistoryStore({ dir })
-    const { handler } = createApiContext({ accounts, resources, history, ssh: { async probe() { return { success: true, latencyMs: 1, output: '' } } } })
+    const probeSsh = { async probe() { return { success: true, latencyMs: 1, output: '' } } }
+    const settings = createSettingsStore({ dir })
+    const trust = createTrustStore()
+    settings.load()
+    const { handler } = createApiContext({ accounts, resources, history, ssh: probeSsh, settings, trust })
     const info = await callApi(handler, 'accounts/list')
     assert.equal(info.json.data.legacy.available, true)
     assert.equal(info.json.data.legacy.count, 1)
@@ -303,6 +312,51 @@ test('API imports legacy accounts', async () => {
   }
 })
 
+test('API serves approval settings and revokes trust grants', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dsh-ssh-helper-api-settings-'))
+  try {
+    const accounts = createAccountStore({ dir })
+    const resources = createResourceStore({ dir, accounts })
+    const history = createHistoryStore({ dir })
+    const settings = createSettingsStore({ dir })
+    const trust = createTrustStore()
+    accounts.load()
+    resources.load()
+    history.load()
+    settings.load()
+    const { handler } = createApiContext({ accounts, resources, history, ssh: { async probe() {} }, settings, trust })
+
+    const initial = await callApi(handler, 'settings/get')
+    assert.equal(initial.status, 200)
+    assert.deepEqual(initial.json.data.settings, { approval: 'once', trustMinutes: 30 })
+    assert.deepEqual(initial.json.data.trusted, [])
+
+    const saved = await callApi(handler, 'settings/save', { approval: 'always', trustMinutes: 10 })
+    assert.equal(saved.status, 200)
+    assert.deepEqual(saved.json.data.settings, { approval: 'always', trustMinutes: 10 })
+
+    const invalid = await callApi(handler, 'settings/save', { approval: 'sometimes' })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.json.error.code, 'invalid-input')
+
+    const grant = trust.grant({ agentId: 'agent-a', kind: 'upload', serverId: 'server-1', label: '6.25', minutes: 30 })
+    const listed = await callApi(handler, 'settings/get')
+    assert.equal(listed.json.data.trusted.length, 1)
+    assert.equal(listed.json.data.trusted[0].label, '6.25')
+
+    const revoked = await callApi(handler, 'trust/revoke', { id: grant.id })
+    assert.equal(revoked.status, 200)
+    assert.equal(revoked.json.data.revoked, true)
+    assert.deepEqual((await callApi(handler, 'settings/get')).json.data.trusted, [])
+
+    const missing = await callApi(handler, 'trust/revoke', {})
+    assert.equal(missing.status, 400)
+    assert.equal(missing.json.error.code, 'invalid-input')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('API enforces trust, POST, body limit and unknown methods', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-ssh-helper-api-'))
   const previousHome = process.env.DSH_HOME
@@ -314,8 +368,11 @@ test('API enforces trust, POST, body limit and unknown methods', async () => {
     const resources = createResourceStore({ dir, accounts })
     const history = createHistoryStore({ dir })
     const ssh = {}
-    const trusted = createApiContext({ accounts, resources, history, ssh })
-    const denied = createApiContext({ accounts, resources, history, ssh }, { trust: false })
+    const settings = createSettingsStore({ dir })
+    const trust = createTrustStore()
+    settings.load()
+    const trusted = createApiContext({ accounts, resources, history, ssh, settings, trust })
+    const denied = createApiContext({ accounts, resources, history, ssh, settings, trust }, { trust: false })
 
     const forbidden = await callApi(denied.handler, 'accounts/list')
     assert.equal(forbidden.status, 403)

@@ -12,6 +12,7 @@
  */
 
 import { remotePathWarnings, shQuote } from './shell.js'
+import { resourceFingerprint } from './trust.js'
 
 /** Tool name for the approved update. */
 const APPLY_TOOL = 'ssh_helper_update_apply'
@@ -32,6 +33,33 @@ const REASON_COMMAND_LIMIT = 300
 function cut(value) {
   if (typeof value !== 'string') return ''
   return value.length <= REASON_COMMAND_LIMIT ? value : `${value.slice(0, REASON_COMMAND_LIMIT)}…`
+}
+
+/**
+ * Whether the operator switched the plugin to never ask.
+ * @param {object | undefined} settings - settings store.
+ * @returns {boolean} auto-approval state.
+ */
+function autoApproved(settings) {
+  try {
+    return Boolean(settings && typeof settings.get === 'function' && settings.get().approval === 'always')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Whether one scope was already approved and is still inside its window.
+ * @param {object | undefined} trust - trust store.
+ * @param {object} scope - scope to test.
+ * @returns {boolean} trust state.
+ */
+function isTrusted(trust, scope) {
+  try {
+    return Boolean(trust && typeof trust.isTrusted === 'function' && trust.isTrusted(scope))
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -253,7 +281,7 @@ function askForBackups(target) {
  * @param {{ update: object, upload?: object, resources: object, backups?: object }} services - services (`update` must expose `peekPlan` and `resolveRollbackTarget`; `upload` must expose `resolve`; `backups` must expose `resolve` and `pin`).
  * @returns {(exec: object, next: Function) => Promise<object>} waterfall handler.
  */
-export function createUpdateGate({ update, upload, resources, backups } = {}) {
+export function createUpdateGate({ update, upload, resources, backups, settings, trust } = {}) {
   if (!update || typeof update !== 'object') throw new TypeError('createUpdateGate: update service is required')
   void resources
 
@@ -268,6 +296,9 @@ export function createUpdateGate({ update, upload, resources, backups } = {}) {
               ? exec.tool.name
               : ''
       if (name !== APPLY_TOOL && name !== ROLLBACK_TOOL && name !== UPLOAD_TOOL && name !== BACKUPS_TOOL) return next()
+      // Global auto-approval: the operator accepted that every remote write runs
+      // without a prompt. Still the plugin's own switch, never the host policy.
+      if (autoApproved(settings)) return next()
 
       const args =
         exec && typeof exec.arguments === 'object' && exec.arguments !== null && !Array.isArray(exec.arguments)
@@ -280,6 +311,17 @@ export function createUpdateGate({ update, upload, resources, backups } = {}) {
         if (planId === '' || typeof update.peekPlan !== 'function') return next()
         const plan = update.peekPlan(planId, agentId)
         if (!plan || !Array.isArray(plan.blockers) || plan.blockers.length > 0) return next()
+        if (
+          isTrusted(trust, {
+            agentId,
+            kind: 'apply',
+            serverId: plan.serverId,
+            resourceId: plan.resourceId,
+            fingerprint: resourceFingerprint(plan),
+          })
+        ) {
+          return next()
+        }
         return askForApply(plan)
       }
 
@@ -308,6 +350,9 @@ export function createUpdateGate({ update, upload, resources, backups } = {}) {
           return next()
         }
         backups.pin(target, agentId)
+        if (isTrusted(trust, { agentId, kind: `backups:${target.action}`, serverId: target.serverId, resourceId: target.resourceId })) {
+          return next()
+        }
         return askForBackups(target)
       }
 
@@ -321,6 +366,7 @@ export function createUpdateGate({ update, upload, resources, backups } = {}) {
           // never turned into an approval prompt.
           return next()
         }
+        if (isTrusted(trust, { agentId, kind: 'upload', serverId: target.serverId })) return next()
         return askForUpload(target)
       }
 
@@ -332,6 +378,17 @@ export function createUpdateGate({ update, upload, resources, backups } = {}) {
       if (!target) return next()
       if (typeof update.pinRollback !== 'function') return next()
       update.pinRollback(target, agentId)
+      if (
+        isTrusted(trust, {
+          agentId,
+          kind: 'rollback',
+          serverId: target.resource.serverId,
+          resourceId: target.resource.id,
+          fingerprint: resourceFingerprint(target.resource),
+        })
+      ) {
+        return next()
+      }
       return askForRollback(target)
     } catch {
       return next()

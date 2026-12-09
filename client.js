@@ -299,6 +299,26 @@ window.__ModuleLoader__.load({
       viewAccounts: '账户',
       viewDeployments: '部署资源',
       viewActivity: '更新记录',
+      viewApprovals: '授权',
+      approvalsIntro: '审批门默认每次询问。这里可以切换到自动授权，或把刚批准的操作在窗口内记住。',
+      approvalModeLabel: '授权模式',
+      approvalModeOnce: '每次确认',
+      approvalModeAlways: '自动授权',
+      approvalModeOnceHint: '首次弹窗；批准后本会话内对该资源自动放行，拒绝则不会留下授权。',
+      approvalModeAlwaysHint: '所有远程写操作都不再弹窗。',
+      approvalAlwaysWarning: '自动授权已开启：智能体保存的任何命令都会直接执行，审批门实际关闭。',
+      trustWindowLabel: '信任窗口（分钟）',
+      trustWindowHint: '批准一次后，同一资源、同一命令的后续调用在此窗口内不再询问；命令或目录改动会立即失效。',
+      trustedTitle: '当前生效的授权',
+      trustedEmpty: '还没有生效中的授权',
+      trustedEmptyHint: '首次批准更新、回滚、上传或备份清理后会出现在这里。',
+      trustRevoke: '撤销',
+      trustRemaining: '剩余',
+      minutesShort: '分钟',
+      actionBackups: '备份清理',
+      toastSettingsSaved: '授权设置已保存',
+      toastTrustRevoked: '已撤销该授权',
+      toastSaveFailed: '保存失败',
       accountsTitle: '服务器账户',
       accountsSubtitle: '管理 SSH 连接；凭据只保存在本机宿主侧。',
       deploymentsTitle: '部署资源',
@@ -504,6 +524,26 @@ window.__ModuleLoader__.load({
       viewAccounts: 'Accounts',
       viewDeployments: 'Deployments',
       viewActivity: 'Activity',
+      viewApprovals: 'Approvals',
+      approvalsIntro: 'The gate asks every time by default. Switch it to automatic, or remember the operation you just approved for a while.',
+      approvalModeLabel: 'Approval mode',
+      approvalModeOnce: 'Ask each time',
+      approvalModeAlways: 'Automatic',
+      approvalModeOnceHint: 'Prompts once; an approval covers this resource for the rest of the window. A rejection grants nothing.',
+      approvalModeAlwaysHint: 'Every remote write runs without a prompt.',
+      approvalAlwaysWarning: 'Automatic approval is on: any command the agent saves runs directly, so the gate is effectively off.',
+      trustWindowLabel: 'Trust window (minutes)',
+      trustWindowHint: 'After one approval, later calls for the same resource and command skip the prompt inside this window; changing the command or directory invalidates it.',
+      trustedTitle: 'Active approvals',
+      trustedEmpty: 'No active approvals',
+      trustedEmptyHint: 'Approve an update, rollback, upload or backup cleanup and it shows up here.',
+      trustRevoke: 'Revoke',
+      trustRemaining: 'left',
+      minutesShort: 'min',
+      actionBackups: 'Backup cleanup',
+      toastSettingsSaved: 'Approval settings saved',
+      toastTrustRevoked: 'Approval revoked',
+      toastSaveFailed: 'Save failed',
       accountsTitle: 'Server accounts',
       accountsSubtitle: 'Manage SSH connections; credentials stay on the host.',
       deploymentsTitle: 'Deployment resources',
@@ -2229,6 +2269,61 @@ window.__ModuleLoader__.load({
               : h('p', { className: 'dsh-ssh-helper-form-hint' }, t('noOutput'))) : null))
     }
 
+    function ApprovalsView(props) {
+      const { t, settings, trusted, onSave, onRevoke } = props
+      const automatic = settings.approval === 'always'
+      const kindLabel = (kind) => {
+        if (kind === 'rollback') return t('actionRollback')
+        if (kind === 'upload') return t('actionUpload')
+        if (kind === 'apply') return t('actionApply')
+        return t('actionBackups')
+      }
+      const trustedList = trusted.length === 0
+        ? h(EmptyState, { icon: 'shield', title: t('trustedEmpty'), description: t('trustedEmptyHint') })
+        : h('ul', { className: 'dsh-ssh-helper-list' },
+          trusted.map((grant) => {
+            const remaining = Math.max(1, Math.round(grant.remainingMs / 60000))
+            const label = grant.label || grant.resourceId || grant.serverId || grant.kind
+            return h('li', { key: grant.id, className: 'dsh-ssh-helper-row' },
+              h('div', { className: 'dsh-ssh-helper-row-main' },
+                h('div', { className: 'dsh-ssh-helper-row-title' }, label),
+                h('div', { className: 'dsh-ssh-helper-row-sub' },
+                  `${kindLabel(grant.kind)} · ${t('trustRemaining')} ${remaining} ${t('minutesShort')}`)),
+              h(Button, { variant: 'ghost', size: 'sm', onClick: () => onRevoke(grant.id) }, t('trustRevoke')))
+          }))
+      return h('section', { className: 'dsh-ssh-helper-view' },
+        h('div', { className: 'dsh-ssh-helper-view-head' },
+          h('div', null,
+            h('h3', null, t('viewApprovals')),
+            h('p', null, t('approvalsIntro'))),
+          h('div', { className: 'dsh-ssh-helper-view-actions' },
+            h(Chip, { tone: automatic ? 'warn' : 'success' }, automatic ? t('approvalModeAlways') : t('approvalModeOnce')))),
+        automatic
+          ? h('div', { className: 'dsh-ssh-helper-error-banner', role: 'alert' },
+            h(Icon, { name: 'alert', size: 14 }),
+            t('approvalAlwaysWarning'))
+          : null,
+        h('div', { className: 'dsh-ssh-helper-form' },
+          h(SectionLabel, { icon: 'shield' }, t('approvalModeLabel')),
+          h(Toggle, {
+            checked: automatic,
+            label: t('approvalModeAlways'),
+            description: automatic ? t('approvalModeAlwaysHint') : t('approvalModeOnceHint'),
+            onChange: (checked) => onSave({ approval: checked ? 'always' : 'once' }),
+          }),
+          h(Field, { label: t('trustWindowLabel'), hint: t('trustWindowHint') },
+            h(TextInput, {
+              type: 'number',
+              value: String(settings.trustMinutes),
+              onChange: (value) => {
+                const minutes = Number(value)
+                if (Number.isFinite(minutes) && minutes >= 1 && minutes <= 1440) onSave({ trustMinutes: Math.round(minutes) })
+              },
+            }))),
+        h(SectionLabel, { icon: 'history' }, t('trustedTitle')),
+        trustedList)
+    }
+
     function ActivityView(props) {
       const { t, entries, total, search, onSearch, filter, onFilter, onRefresh, onCopy, refreshing } = props
       const groups = groupHistoryByDay(entries)
@@ -2273,6 +2368,8 @@ window.__ModuleLoader__.load({
       const [accounts, setAccounts] = useState([])
       const [resources, setResources] = useState([])
       const [history, setHistory] = useState([])
+      const [approvalSettings, setApprovalSettings] = useState({ approval: 'once', trustMinutes: 30 })
+      const [trusted, setTrusted] = useState([])
       const [legacy, setLegacy] = useState({ available: false, count: 0 })
       const [legacyDismissed, setLegacyDismissed] = useState(readLegacyDismissed)
       const [view, setView] = useState('accounts')
@@ -2311,6 +2408,7 @@ window.__ModuleLoader__.load({
           call('accounts/list'),
           call('resources/list'),
           call('history/list', { limit: 200 }),
+          call('settings/get'),
         ])
         if (!mounted.current) return false
         let failed = 0
@@ -2330,7 +2428,13 @@ window.__ModuleLoader__.load({
         } else {
           failed += 1
         }
-        if (failed === 3) {
+        if (results[3].status === 'fulfilled' && results[3].value !== null && typeof results[3].value === 'object') {
+          if (results[3].value.settings !== null && typeof results[3].value.settings === 'object') setApprovalSettings(results[3].value.settings)
+          setTrusted(Array.isArray(results[3].value.trusted) ? results[3].value.trusted : [])
+        } else {
+          failed += 1
+        }
+        if (failed === 4) {
           setBootStatus('error')
           setBootError(errorMessage(results[0].reason, t('loadFailed')))
           return false
@@ -2393,6 +2497,40 @@ window.__ModuleLoader__.load({
           if (mounted.current) setResources(Array.isArray(data.resources) ? data.resources : [])
         } catch (caught) {
           if (mounted.current) pushToast(errorMessage(caught, t('toastRefreshFailed')), 'error')
+        }
+      }
+
+      async function refreshSettings() {
+        try {
+          const data = await call('settings/get')
+          if (!mounted.current) return
+          if (data.settings !== null && typeof data.settings === 'object') setApprovalSettings(data.settings)
+          setTrusted(Array.isArray(data.trusted) ? data.trusted : [])
+        } catch {
+          /* settings are optional for the rest of the panel */
+        }
+      }
+
+      async function saveApprovalSettings(patch) {
+        try {
+          const data = await call('settings/save', patch)
+          if (!mounted.current) return
+          if (data.settings !== null && typeof data.settings === 'object') setApprovalSettings(data.settings)
+          await refreshSettings()
+          if (mounted.current) pushToast(t('toastSettingsSaved'))
+        } catch (caught) {
+          if (mounted.current) pushToast(errorMessage(caught, t('toastSaveFailed')), 'error')
+        }
+      }
+
+      async function revokeTrust(id) {
+        try {
+          await call('trust/revoke', { id })
+          if (!mounted.current) return
+          await refreshSettings()
+          if (mounted.current) pushToast(t('toastTrustRevoked'))
+        } catch (caught) {
+          if (mounted.current) pushToast(errorMessage(caught, t('toastSaveFailed')), 'error')
         }
       }
 
@@ -2633,6 +2771,7 @@ window.__ModuleLoader__.load({
         { id: 'accounts', icon: 'server', label: t('viewAccounts'), count: accounts.length },
         { id: 'deployments', icon: 'terminal', label: t('viewDeployments'), count: resources.length },
         { id: 'activity', icon: 'history', label: t('viewActivity'), count: history.length },
+        { id: 'approvals', icon: 'shield', label: t('viewApprovals'), count: trusted.length },
       ]
 
       let content = null
@@ -2684,6 +2823,14 @@ window.__ModuleLoader__.load({
           hasAccounts: accounts.length > 0,
           selectedId: selectedResourceId,
           onGoToAccounts: goToAccounts,
+        })
+      } else if (view === 'approvals') {
+        content = h(ApprovalsView, {
+          t,
+          settings: approvalSettings,
+          trusted,
+          onSave: saveApprovalSettings,
+          onRevoke: revokeTrust,
         })
       } else {
         content = h(ActivityView, {

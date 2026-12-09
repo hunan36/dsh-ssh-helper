@@ -231,7 +231,7 @@ async function runConnectionTest(ssh, record) {
  * @param {{ accounts: object, resources: object, history: object, ssh: object }} services - stores and client.
  * @returns {Record<string, (body: object) => Promise<object>>} method handlers.
  */
-function createMethods({ accounts, resources, history, ssh }) {
+function createMethods({ accounts, resources, history, ssh, settings, trust }) {
   return {
     /**
      * @returns {Promise<{ accounts: object[], legacy: { available: boolean, count: number } }>} accounts and legacy info.
@@ -341,21 +341,44 @@ function createMethods({ accounts, resources, history, ssh }) {
         typeof body.limit === 'number' && Number.isFinite(body.limit) ? Math.min(200, Math.max(1, Math.round(body.limit))) : undefined
       return { history: history.list({ resourceId, limit }) }
     },
+    /**
+     * @returns {Promise<{ settings: object, trusted: object[] }>} approval settings plus active grants.
+     */
+    async 'settings/get'() {
+      return { settings: settings.get(), trusted: trust.list() }
+    },
+    /**
+     * @param {object} body - `{ approval?, trustMinutes? }`.
+     * @returns {Promise<{ settings: object }>} stored settings.
+     */
+    async 'settings/save'(body) {
+      return { settings: await settings.save(body) }
+    },
+    /**
+     * @param {object} body - `{ id }`.
+     * @returns {Promise<{ revoked: boolean }>} whether a grant was removed.
+     */
+    async 'trust/revoke'(body) {
+      const id = requireId(body, '信任 id')
+      return { revoked: trust.revoke(id) }
+    },
   }
 }
 
 /**
  * Register the `/ssh-helper/api` prefix route.
  * @param {object} ctx - host plugin context (`webServer`, `connection`).
- * @param {{ accounts: object, resources: object, history: object, ssh: object }} services - stores and client.
+ * @param {{ accounts: object, resources: object, history: object, ssh: object, settings: object, trust: object }} services - stores and client.
  * @returns {() => void} route disposer.
  */
-export function registerApiRoutes(ctx, { accounts, resources, history, ssh } = {}) {
+export function registerApiRoutes(ctx, { accounts, resources, history, ssh, settings, trust } = {}) {
   if (!ctx || !ctx.webServer || typeof ctx.webServer.register !== 'function') {
     throw new Error('dsh-ssh-helper: webServer service is unavailable')
   }
-  if (!accounts || !resources || !history || !ssh) throw new Error('dsh-ssh-helper: API services are unavailable')
-  const methods = createMethods({ accounts, resources, history, ssh })
+  if (!accounts || !resources || !history || !ssh || !settings || !trust) {
+    throw new Error('dsh-ssh-helper: API services are unavailable')
+  }
+  const methods = createMethods({ accounts, resources, history, ssh, settings, trust })
 
   /**
    * Request handler for the prefix route.

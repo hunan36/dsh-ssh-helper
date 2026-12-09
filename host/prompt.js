@@ -80,7 +80,7 @@ function buildText({ accounts, resources }) {
     '',
     'Workflow: use `ssh_helper_discover` to find deployment directories, then `ssh_helper_resources` to save them; use `ssh_helper_upload` to push a local build artifact (SFTP, size and SHA-256 verified) when the deployment needs one; use `ssh_helper_update_plan` to produce a read-only plan, then `ssh_helper_update_apply` to execute it; use `ssh_helper_update_rollback` to restore the last backup.',
     'Backup archives default to `/tmp/ssh-helper-backups/<resource>/` and are cleared on reboot: they are a rollback window for the deploy that just landed, not an archive of record. Use `ssh_helper_backups` with `action: "list"` to inspect them, or `action: "prune"`/`"purge"` to delete them.',
-    '`ssh_helper_upload`, `ssh_helper_update_apply`, `ssh_helper_update_rollback` and `ssh_helper_backups` (prune/purge only) always ask the user for approval. Never try to bypass approval, never run managed directory changes through a generic `ssh_exec`, and never put passwords, private keys, passphrases or tokens in update commands.',
+    '`ssh_helper_upload`, `ssh_helper_update_apply`, `ssh_helper_update_rollback` and `ssh_helper_backups` (prune/purge only) ask the user for approval unless the operator already approved the same resource and command in the approval window, or switched the plugin to automatic approval. Never try to bypass approval, never run managed directory changes through a generic `ssh_exec`, and never put passwords, private keys, passphrases or tokens in update commands.',
   )
   return lines.join('\n')
 }

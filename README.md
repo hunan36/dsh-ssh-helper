@@ -47,9 +47,10 @@ The approval is not a convention the model is politely asked to follow. It is a 
 | Update planning | `ssh_helper_update_plan` runs a read-only preflight (directory exists, writable, free space for the backup, markers, git state) and returns a plan id, warnings and blockers. Nothing is modified. |
 | Gated apply | `ssh_helper_update_apply` backs up, runs update → restart, prunes old backups and records history; the **verify command keeps running in the background**, so the call returns without waiting for the service health check. Always asks first. |
 | Gated rollback | `ssh_helper_update_rollback` moves the current directory aside, extracts the recorded backup, then optionally restarts and verifies. Always asks first. |
+| Approval mode and trust window | The Approvals view switches between ask-each-time and automatic, and sets the trust window (default 30 minutes); one approval covers the same resource and command until it expires or the command changes, and grants die with the host process. |
 | Gated upload | `ssh_helper_upload` pushes one local file over SFTP, then verifies byte size and SHA-256 **on the server**. Partial verification is reported as `partial`, not `success`. |
 | Update history | Every apply, rollback and upload records its steps, exit codes, durations and output tails (last 200 entries). A background verification rewrites its own entry when it settles, so the final status is still success or unconfirmed. |
-| System prompt | A `## SSH Helper` section is rebuilt on every turn with the current accounts and resources, and states that the three write tools always require approval. |
+| System prompt | A `## SSH Helper` section is rebuilt on every turn with the current accounts and resources, and states the approval rule the write tools follow under the configured mode. |
 | Bilingual panel | Left-sidebar panel with English and Chinese strings; Accounts / Deployments / Activity views, search, status filters and copy-to-session prompt buttons. |
 
 ## Install
@@ -162,6 +163,17 @@ DSH then requests approval and **only dispatches the tool on an `allowed-once` d
 4. For apply and rollback, no other apply/rollback is already running against that server.
 
 ### The gate fails closed
+
+### Approval mode and trust window
+
+The panel's **Approvals** view has two switches, both plugin-side — they are not the DSH session approval policy:
+
+- **Approval mode**
+  - `Ask each time` (default): every write prompts.
+  - `Automatic`: `apply` / `rollback` / `upload` / `backups purge` never prompt. The view shows a red warning: a resource's `save` is not gated, so this turns the plugin into arbitrary remote execution. Use it only for throwaway dev hosts.
+- **Trust window (1–1440 minutes, default 30)**: in `Ask each time`, one approval covers later calls for the same resource and the same command fingerprint (`appDir` + update/restart/verify commands) inside the window. Editing a command or the directory invalidates the fingerprint and the next call prompts again. A rejection records nothing.
+
+Why it works this way: DSH's approval seam only issues `allowed-once` grants and its prompt cannot gain a third button, so "allow for this task" is implemented plugin-side. A tool body only runs after `allowed-once`, so **the body starting is proof of the approval**; it records the scope in an in-process trust table that the gate consults before asking. Grants are not persisted and die with the host process.
 
 If the gate cannot be registered at all — a harness that renames `tools/pre-execute`, a plugin-ordering failure, any throw — the host logs a warning and **registers only the read-only tools**. `apply`, `rollback` and `upload` are never mounted. This matters because DSH's `tools/pre-execute` waterfall defaults to *allow*: a write tool without a gate is a write with no approval, so a missing gate must remove the tool rather than leave it unguarded. You get four tools instead of seven, and the agent is told the write tools are unavailable.
 
