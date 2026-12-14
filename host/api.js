@@ -4,9 +4,10 @@
  * One prefix route, `/ssh-helper/api`, answers
  * `POST /ssh-helper/api/<method>` with a JSON body and a JSON envelope:
  * `{ ok: true, data }` on success and `{ ok: false, error: { code, message } }`
- * on failure. Requests are fenced by `ctx.connection.requestRejection`, bodies
- * are bounded to 1 MiB, and no handler ever returns a password, private key or
- * passphrase.
+ * on failure. Current DSH admits requests before the route handler and passes
+ * the admitted Peer; older DSH fences them through `ctx.connection.requestRejection`.
+ * Bodies are bounded to 1 MiB, and no handler ever returns a password, private
+ * key or passphrase.
  *
  * @module host/api
  */
@@ -178,8 +179,8 @@ async function readJsonBody(req) {
  *
  * The check is conservative: an absent or unrelated `content-type` is rejected.
  * A browser cannot send `application/json` cross-origin without a preflight, so
- * this is a second fence behind `requestRejection` and it keeps form-encoded or
- * plain-text traffic away from the JSON parser.
+ * this is a second fence behind the connection admission and it keeps
+ * form-encoded or plain-text traffic away from the JSON parser.
  *
  * @param {object} req - IncomingMessage-like object.
  * @returns {boolean} whether the request declares `application/json`.
@@ -384,9 +385,10 @@ export function registerApiRoutes(ctx, { accounts, resources, history, ssh, sett
    * Request handler for the prefix route.
    * @param {object} req - IncomingMessage.
    * @param {object} res - ServerResponse.
+   * @param {{ principal?: { kind?: string } }} [peer] - Peer admitted by current DSH.
    * @returns {Promise<void>} resolves once the response settled.
    */
-  async function handle(req, res) {
+  async function handle(req, res, peer) {
     let closed = false
     const markClosed = () => {
       closed = true
@@ -399,10 +401,16 @@ export function registerApiRoutes(ctx, { accounts, resources, history, ssh, sett
     }
     try {
       const connection = ctx.connection
-      let rejected = true
-      try {
-        rejected = !connection || typeof connection.requestRejection !== 'function' ? true : connection.requestRejection(req) !== undefined
-      } catch {
+      let rejected = false
+      if (connection && typeof connection.requestRejection === 'function') {
+        // Older DSH: the connection service fenced the request itself.
+        try {
+          rejected = connection.requestRejection(req) !== undefined
+        } catch {
+          rejected = true
+        }
+      } else if (!peer || peer.principal?.kind !== 'owner') {
+        // Current DSH: the route requires auth by default and admits a Peer.
         rejected = true
       }
       if (rejected) {

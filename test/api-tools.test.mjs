@@ -111,7 +111,7 @@ function mockRequest(body, options = {}) {
  * @param {Function} handler - route handler.
  * @param {string} method - API method.
  * @param {unknown} [body] - JSON body.
- * @param {{ method?: string, headers?: object }} [options] - HTTP method/header override.
+ * @param {{ method?: string, headers?: object, peer?: object }} [options] - HTTP method/header override and admitted Peer.
  * @returns {Promise<{ status: number, json: object }>} response.
  */
 async function callApi(handler, method, body, options = {}) {
@@ -121,14 +121,14 @@ async function callApi(handler, method, body, options = {}) {
     method: options.method ?? 'POST',
     ...(options.headers === undefined ? {} : { headers: options.headers }),
   })
-  await handler(req, res)
+  await handler(req, res, options.peer)
   return { status: res.status, json: res.body === '' ? null : JSON.parse(res.body), headers: res.headers }
 }
 
 /**
  * Create an API context and register the routes.
  * @param {object} services - services.
- * @param {{ trust?: boolean }} [options] - trust override.
+ * @param {{ trust?: boolean, connection?: object }} [options] - trust override and connection override.
  * @returns {{ ctx: object, routes: object[], handler: Function }} context.
  */
 function createApiContext(services, options = {}) {
@@ -140,7 +140,9 @@ function createApiContext(services, options = {}) {
         return () => {}
       },
     },
-    connection: { requestRejection: () => (options.trust === false ? { reason: 'no' } : undefined) },
+    connection: options.connection === undefined
+      ? { requestRejection: () => (options.trust === false ? { reason: 'no' } : undefined) }
+      : options.connection,
     logger: { warn() {} },
   }
   registerApiRoutes(ctx, services)
@@ -419,6 +421,45 @@ test('API enforces trust, POST, body limit and unknown methods', async () => {
     const missingId = await callApi(trusted.handler, 'accounts/delete', {})
     assert.equal(missingId.status, 400)
     assert.equal(missingId.json.error.code, 'invalid-input')
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = previousProfile
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('API admits current DSH owner Peer without the removed requestRejection fence', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dsh-ssh-helper-api-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE_DIR
+  try {
+    delete process.env.DSH_HOME
+    delete process.env.DSH_PROFILE_DIR
+    const accounts = createAccountStore({ dir })
+    const resources = createResourceStore({ dir, accounts })
+    const history = createHistoryStore({ dir })
+    const settings = createSettingsStore({ dir })
+    const trust = createTrustStore()
+    settings.load()
+    const services = { accounts, resources, history, ssh: {}, settings, trust }
+    const current = createApiContext(services, { connection: {} })
+
+    const missingPeer = await callApi(current.handler, 'accounts/list')
+    assert.equal(missingPeer.status, 403)
+    assert.equal(missingPeer.json.ok, false)
+
+    const notOwner = await callApi(current.handler, 'accounts/list', undefined, {
+      peer: { principal: { kind: 'guest' } },
+    })
+    assert.equal(notOwner.status, 403)
+
+    const admitted = await callApi(current.handler, 'accounts/list', undefined, {
+      peer: { principal: { kind: 'owner' } },
+    })
+    assert.equal(admitted.status, 200)
+    assert.equal(admitted.json.ok, true)
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
